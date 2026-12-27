@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"time"
 
 	"github.com/tsvsheet/go-tsvsheet"
@@ -86,25 +85,5 @@ func hostPatterns(hosts []string) []importer.HostPattern {
 func wireRefresh(sess *session.Session, cache *importer.Cache) {
 	if cache != nil {
 		sess.OnRefresh(cache.Clear)
-	}
-}
-
-// importedAction adapts a stream-injected function to a cli Action and injects the --max-cells resource
-// limits and resolves the import Fetcher (nil when --allow-import is off) from
-// the flags, for the one-shot compute commands (render, parse). Flag validation
-// failures surface as the command's error.
-func importedAction(fn func(Streams, positional, tsvsheet.Limits, tsvsheet.Fetcher) error) cli.ActionFunc {
-	return func(_ context.Context, c *cli.Command) error {
-		base, closeData, err := resolveData(c)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = closeData() }()
-		fetcher, _, err := resolveImport(c, base)
-		if err != nil {
-			return err
-		}
-		streams := Streams{In: stdin, Out: c.Root().Writer, Err: stderr}
-		return fn(streams, positional(c.Args().Slice()), maxCellsLimits(c), fetcher)
 	}
 }

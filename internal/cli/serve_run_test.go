@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,7 +12,6 @@ import (
 	"github.com/tsvsheet/go-tsvsheet"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
-	"github.com/tsvsheet/tsvsheet.go/internal/importer"
 	"github.com/tsvsheet/tsvsheet.go/internal/session"
 )
 
@@ -47,7 +46,7 @@ func TestBuildRefresh(t *testing.T) {
 func TestLoadServer_BadRefreshPattern(t *testing.T) {
 	t.Parallel()
 
-	_, err := loadServer(serveConfig{source: sheetFile(t), refresh: "garbage!!!"})
+	_, err := loadServer(editorConfig{source: sheetFile(t), refresh: "garbage!!!", compute: plain()})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
 }
@@ -61,15 +60,15 @@ func sheetFile(t *testing.T) sourcePath {
 func TestLoadServer_OK(t *testing.T) {
 	t.Parallel()
 
-	srv, err := loadServer(serveConfig{source: sheetFile(t)})
+	srv, err := loadServer(editing(sheetFile(t)))
 	require.NoError(t, err)
-	assert.NotNil(t, srv)
+	assert.NotNil(t, srv.Handler())
 }
 
 func TestLoadServer_RequiresFile(t *testing.T) {
 	t.Parallel()
 
-	_, err := loadServer(serveConfig{source: "-"})
+	_, err := loadServer(editing("-"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
 }
@@ -77,7 +76,7 @@ func TestLoadServer_RequiresFile(t *testing.T) {
 func TestLoadServer_FileMissing(t *testing.T) {
 	t.Parallel()
 
-	_, err := loadServer(serveConfig{source: "/no/such.tsvt"})
+	_, err := loadServer(editing("/no/such.tsvt"))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, constants.ErrOpenFile)
 }
@@ -86,7 +85,7 @@ func TestLoadServer_SyntaxError(t *testing.T) {
 	t.Parallel()
 
 	path := writeTemp(t, "bad.tsvt", "1\t=sum(\n")
-	_, err := loadServer(serveConfig{source: sourcePath(path)})
+	_, err := loadServer(editing(sourcePath(path)))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrSyntax)
 }
@@ -95,7 +94,7 @@ func TestSaver_WritesFile(t *testing.T) {
 	t.Parallel()
 
 	source := sheetFile(t)
-	sess, _, err := loadEditable(source, false, tsvsheet.DefaultLimits(), nil)
+	sess, _, err := loadEditable(editing(source))
 	require.NoError(t, err)
 
 	require.NoError(t, saver(sess, source)())
@@ -105,134 +104,9 @@ func TestSaver_WritesFile(t *testing.T) {
 	assert.Equal(t, sampleSheet, string(written))
 }
 
-func TestRunServe_GracefulShutdown(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // already cancelled → server starts then shuts down immediately
-
-	err := runServe(ctx, serveConfig{source: sheetFile(t), host: defaultServeHost, port: 0})
-	require.NoError(t, err)
-}
-
-func TestRunServe_LoadError(t *testing.T) {
-	t.Parallel()
-
-	err := runServe(context.Background(), serveConfig{source: "-"})
-	require.Error(t, err)
-	assert.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
-}
-
-func TestRunServe_NonLoopbackWarns(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	// A non-loopback host logs a warning, then shuts down on the cancelled ctx.
-	err := runServe(ctx, serveConfig{source: sheetFile(t), host: nonLoopbackHost, port: 0})
-	require.NoError(t, err)
-}
-
-func TestServeCommand_Integration(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	cmd := serveCommand()
-	err := cmd.Run(ctx, []string{cmdServe, cmdServeSheet, string(sheetFile(t)), "--port", "0"})
-	require.NoError(t, err)
-}
-
 // nonLoopbackHost is a bind address that is not loopback, exercising the
 // exposure guard and warning paths.
 const nonLoopbackHost = "0.0.0.0"
-
-// importFetcher builds a real (unused-at-rest) import Fetcher/Cache for the
-// exposure tests — its mere presence flips serve's import posture.
-func importFetcher() *importer.Cache {
-	return importer.NewCache(importer.New(importer.Config{}))
-}
-
-func TestGuardImportExposure(t *testing.T) {
-	t.Parallel()
-
-	cache := importFetcher()
-
-	// Imports on + a non-loopback bind → refused.
-	err := guardImportExposure(serveConfig{host: nonLoopbackHost, fetcher: cache}, loopbackBind(false))
-	require.Error(t, err)
-	assert.ErrorIs(t, err, constants.ErrImportServeExposed)
-
-	// Imports on + loopback → allowed.
-	require.NoError(t, guardImportExposure(serveConfig{host: defaultServeHost, fetcher: cache}, loopbackBind(true)))
-
-	// Imports off (nil fetcher) + non-loopback → allowed (only the file-serving
-	// warning applies there, not the import refusal).
-	require.NoError(t, guardImportExposure(serveConfig{host: nonLoopbackHost}, loopbackBind(false)))
-}
-
-func TestRunServe_ImportsOnNonLoopbackRefused(t *testing.T) {
-	t.Parallel()
-
-	cache := importFetcher()
-	err := runServe(
-		context.Background(),
-		serveConfig{source: sheetFile(t), host: nonLoopbackHost, port: 0, fetcher: cache, cache: cache},
-	)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, constants.ErrImportServeExposed)
-}
-
-func TestRunServe_ImportsOnLoopbackStarts(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	cache := importFetcher()
-	err := runServe(
-		ctx,
-		serveConfig{source: sheetFile(t), host: defaultServeHost, port: 0, fetcher: cache, cache: cache},
-	)
-	require.NoError(t, err)
-}
-
-func TestServeCommand_AllowImportRequiresHost(t *testing.T) {
-	t.Parallel()
-
-	cmd := serveCommand()
-	err := cmd.Run(
-		context.Background(),
-		[]string{cmdServe, cmdServeSheet, "--allow-import", string(sheetFile(t)), "--port", "0"},
-	)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
-}
-
-func TestServeCommand_AllowImportWithHost(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	cmd := serveCommand()
-	err := cmd.Run(
-		ctx,
-		[]string{
-			cmdServe,
-			cmdServeSheet,
-			"--allow-import",
-			"--import-host",
-			"example.com",
-			string(sheetFile(t)),
-			"--port",
-			"0",
-		},
-	)
-	require.NoError(t, err)
-}
 
 func TestBuildRefresh_ScheduledCadence(t *testing.T) {
 	t.Parallel()
@@ -257,12 +131,51 @@ func TestLoadServer_RefusesOverBudgetDocuments(t *testing.T) {
 
 	tight := tsvsheet.DefaultLimits()
 	tight.ResidentCells = 2
-	_, err := loadServer(serveConfig{source: sourcePath(path), limits: tight})
+	_, err := loadServer(editorConfig{source: sourcePath(path), compute: computation{now: time.Now, limits: tight}})
 	require.ErrorIs(t, err, tsvsheet.ErrDocTooLarge)
 	assert.Contains(t, err.Error(), "--max-cells", "the refusal names the remedy")
 
 	raised := tight
 	raised.ResidentCells = 6
-	_, err = loadServer(serveConfig{source: sourcePath(path), limits: raised})
+	_, err = loadServer(editorConfig{source: sourcePath(path), compute: computation{now: time.Now, limits: raised}})
 	require.NoError(t, err, "the same file under a raised budget serves — budgets are policy")
+}
+
+// TestServeSheet_SavesAnEdit proves the command over HTTP: it answers the computed sheet,
+// takes an edit and writes the file.
+func TestServeSheet_SavesAnEdit(t *testing.T) {
+	t.Parallel()
+
+	path := string(sheetFile(t))
+	server := started(t, cmdServe, cmdServeSheet, path)
+	assert.Equal(t, "127.0.0.1:8080", server.requested)
+	assert.Contains(t, server.get(t, "/api/state").body, `"9"`)
+	const edit = `{"row":0,"col":0,"text":"7"}`
+	require.Equal(t, http.StatusOK, server.ask(t, http.MethodPut, "/api/cell", edit, "", nil).status)
+	require.Equal(t, http.StatusOK, server.ask(t, http.MethodPost, "/api/save", "", "", nil).status)
+	require.NoError(t, server.stop())
+
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "7\t3\t=A1+B1\n4\t5\t=A2+B2\n", string(saved))
+	assert.NotContains(t, server.logs.String(), exposedWarning)
+}
+
+// TestServeSheet_Exposed proves the two rules for an address that other computers can
+// reach: the program warns, and it refuses imports.
+func TestServeSheet_Exposed(t *testing.T) {
+	t.Parallel()
+
+	exposed := func(args ...string) []string {
+		return append([]string{cmdServe, cmdServeSheet, "--host", nonLoopbackHost, "--port", "0"}, args...)
+	}
+	server := started(t, exposed(string(sheetFile(t)))...)
+	require.NoError(t, server.stop())
+	assert.Contains(t, server.logs.String(), exposedWarning)
+
+	_, err := runCLI(t, exposed("--allow-import", "--import-host", "example.com", string(sheetFile(t)))...)
+	require.ErrorIs(t, err, constants.ErrImportServeExposed)
+
+	_, err = runCLI(t, exposed("/no/such.tsvt")...)
+	assert.ErrorIs(t, err, constants.ErrOpenFile)
 }

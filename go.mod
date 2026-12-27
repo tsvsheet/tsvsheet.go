@@ -1,18 +1,18 @@
 module github.com/tsvsheet/tsvsheet.go
 
-go 1.26.5
+go 1.27.0
 
 require (
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/lipgloss v1.1.0
-	github.com/gomatic/go-error v0.3.18
-	github.com/gomatic/go-httpserver v0.3.26
-	github.com/gomatic/go-log v0.3.16
+	github.com/gomatic/go-app v0.9.0
+	github.com/gomatic/go-error v0.3.19
+	github.com/gomatic/go-log v0.4.0
 	github.com/stretchr/testify v1.12.1
-	github.com/tsvsheet/go-isnow v0.1.12
-	github.com/tsvsheet/go-tsvsheet v0.28.3
-	github.com/tsvsheet/tsvsheet.api v0.3.2
-	github.com/urfave/cli/v3 v3.11.0
+	github.com/tsvsheet/go-isnow v0.1.13
+	github.com/tsvsheet/go-tsvsheet v0.31.0
+	github.com/tsvsheet/tsvsheet.api v0.4.0
+	github.com/urfave/cli/v3 v3.14.0
 )
 
 require (
@@ -36,6 +36,6 @@ require (
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/exp v0.0.0-20260727155853-b88d891fe743 // indirect
-	golang.org/x/sys v0.47.0 // indirect
-	golang.org/x/text v0.40.0 // indirect
+	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
 )

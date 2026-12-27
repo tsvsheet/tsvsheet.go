@@ -27,7 +27,6 @@ func TestServerSentinels(t *testing.T) {
 	guarded.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Contains(t, rec.Body.String(), constants.ErrForbidden.Error())
-	assert.ErrorIs(t, constants.ErrForbidden.With(nil), constants.ErrForbidden)
 
 	// A same-site write is refused too: a sub-domain a browser labels
 	// "same-site" is still not this origin, and the guard's whole purpose is

@@ -2,12 +2,12 @@ package cli
 
 import (
 	"context"
-	"log/slog"
 	"net/url"
 
-	httpserver "github.com/gomatic/go-httpserver"
+	"github.com/tsvsheet/tsvsheet.api/server"
 	"github.com/urfave/cli/v3"
 
+	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 	"github.com/tsvsheet/tsvsheet.go/internal/dataserve"
 	"github.com/tsvsheet/tsvsheet.go/internal/importer"
 )
@@ -51,13 +51,13 @@ func dataFlags() []cli.Flag {
 // being named on the command line — and a bad one fails here at startup, never
 // as a deferred #IMPORT! at compute time. Anything else is a directory: a server
 // is started on loopback for this run, and the returned closer stops it.
-func resolveData(c *cli.Command) (importer.DataBase, dataCloser, error) {
+func (e Env) resolveData(ctx context.Context, c *cli.Command) (importer.DataBase, dataCloser, error) {
 	spec := dataSpec(c.String(flagData))
 	if spec == "" {
 		return importer.DataBase{}, noCloseData, nil
 	}
 	if !spec.hasScheme() {
-		return startScopedData(dataserve.Root(spec))
+		return e.publish(ctx, dataserve.Root(spec))
 	}
 	base, err := importer.NewDataBase(importer.BaseURL(spec))
 	return base, noCloseData, err
@@ -71,27 +71,34 @@ func (d dataSpec) hasScheme() bool {
 	return err == nil && len(parsed.Scheme) > 1
 }
 
-// startScopedData publishes dir on loopback for the life of one command and
-// returns its base plus the closer that stops it.
-func startScopedData(dir dataserve.Root) (importer.DataBase, dataCloser, error) {
-	server, err := dataserve.Start(dir, dataserve.LoopbackAny)
+// scopedAddress is where --data publishes a directory: this computer only, on a port that
+// the system chooses.
+const scopedAddress = "127.0.0.1:0"
+
+// publish serves a directory for the life of one command. It returns the data base of the
+// server, and the closer that stops it.
+func (e Env) publish(ctx context.Context, dir dataserve.Root) (importer.DataBase, dataCloser, error) {
+	handler, err := dataserve.Handler(dir)
 	if err != nil {
 		return importer.DataBase{}, noCloseData, err
 	}
-	return importer.LoopbackBase(importer.HostPort(server.Addr())), server.Close, nil
-}
-
-// dataConfig binds the data command's published directory and bind address.
-type dataConfig struct {
-	root dataserve.Root
-	host string
-	port int
+	listener, err := e.Listen("tcp", scopedAddress)
+	if err != nil {
+		return importer.DataBase{}, noCloseData, constants.ErrListen.With(err, flagAddr, scopedAddress)
+	}
+	serving, stop := context.WithCancel(ctx)
+	stopped := make(chan error, 1)
+	go func() { stopped <- server.Serve(serving, listener, server.LoopbackOnly(handler)) }()
+	closeData := func() error {
+		stop()
+		return <-stopped
+	}
+	return importer.LoopbackBase(importer.HostPort(listener.Addr().String())), closeData, nil
 }
 
 // dataCommand builds the `data` command: the same server --data starts, run in
 // the foreground until interrupted.
-func dataCommand() *cli.Command {
-	cfg := dataConfig{}
+func dataCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      cmdData,
 		Usage:     "Serve a directory of tabular data for relative import references.",
@@ -112,55 +119,35 @@ Examples:
   tsv data ./data
   tsv data --port 8137 ./data`,
 		Flags: []cli.Flag{
-			&cli.StringFlag{
-				Name:        "host",
-				Sources:     cli.EnvVars("HOST"),
-				Value:       defaultServeHost,
-				Usage:       "Host address to bind",
-				Destination: &cfg.host,
-			},
+			hostFlag(),
 			&cli.IntFlag{
-				Name:        "port",
-				Aliases:     []string{"p"},
-				Sources:     cli.EnvVars("PORT"),
-				Value:       0, // the documented default: 0 asks the kernel for a free port
-				Usage:       "Port to listen on (0 asks the kernel for a free one)",
-				Destination: &cfg.port,
+				Name:    flagPort,
+				Aliases: []string{"p"},
+				Sources: cli.EnvVars("PORT"),
+				Value:   0, // the documented default: 0 asks the kernel for a free port
+				Usage:   "Port to listen on (0 asks the kernel for a free one)",
 			},
 		},
-		Action: func(ctx context.Context, c *cli.Command) error {
-			cfg.root = dataserve.Root(positional(c.Args().Slice()).text(0))
-			if cfg.root == "" {
+		Action: atMost(1, func(ctx context.Context, c *cli.Command) error {
+			root := dataserve.Root(c.Args().First())
+			if root == "" {
 				return missingArgument(c)
 			}
-			return runData(ctx, cfg)
-		},
+			return serveData(ctx, env, bindingOf(c, env.logger(c)), root)
+		}),
 	}
 }
 
-// runData publishes cfg.root over HTTP until ctx is cancelled (Ctrl-C). The
-// directory is required — there is no stdin equivalent for a directory, and
-// defaulting to the working directory would publish whatever happened to be
-// there — and the command shows its help rather than calling here when it is
-// omitted.
-func runData(ctx context.Context, cfg dataConfig) error {
-	handler, err := dataserve.Handler(cfg.root)
+// serveData publishes a directory over HTTP until ctx is cancelled (Ctrl-C). The
+// directory is required: a default would publish whatever happened to be in the working
+// directory.
+func serveData(ctx context.Context, env Env, at binding, root dataserve.Root) error {
+	handler, err := dataserve.Handler(root)
 	if err != nil {
 		return err
 	}
-	warnNonLoopback(bindHost(cfg.host), loopbackBind(importer.IsLoopback(importer.Host(cfg.host))))
-	server := httpserver.New(
-		slog.Default(),
-		httpserver.Host(cfg.host),
-		httpserver.Port(cfg.port),
-		observed(handler, "tsv_data"),
-	)
-	slog.Info(
-		"serving data",
-		"url",
-		"http://"+listenAddress(httpserver.Host(cfg.host), httpserver.Port(cfg.port))+"/",
-		"root",
-		string(cfg.root),
-	)
-	return server.Serve(ctx, shutdownTimeout)
+	at.warnExposed(ctx)
+	return env.serve(ctx, at.logger, surface{
+		handler: handler, address: at.address, metrics: "tsv_data", title: "serving data",
+	})
 }

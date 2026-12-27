@@ -18,7 +18,10 @@ import (
 // exactly that, including the argument's form and a worked example. A usage
 // mistake is also not a runtime failure, so it has no business in the log
 // stream a real failure shares.
+//
+// The help goes to the diagnostics, because the output can be a file or a pipe.
 func missingArgument(c *cli.Command) error {
+	c.Root().Writer = c.Root().ErrWriter
 	_ = cli.ShowSubcommandHelp(c)
 	return constants.ErrUsage
 }

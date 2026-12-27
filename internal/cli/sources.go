@@ -16,14 +16,6 @@ import (
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 )
 
-// Streams are a command's injected I/O: input, output, and diagnostics. Real
-// runs wire os.Stdin/Stdout/Stderr; tests wire buffers.
-type Streams struct {
-	In  io.Reader
-	Out io.Writer
-	Err io.Writer
-}
-
 // sourcePath is a positional spreadsheet path. Empty or "-" means stdin.
 type sourcePath string
 

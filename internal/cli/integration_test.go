@@ -8,7 +8,6 @@
 package cli
 
 import (
-	"io"
 	"os"
 	"strings"
 	"testing"
@@ -90,15 +89,12 @@ func TestIntegration_ApplyHonorsTheBudget(t *testing.T) {
 // TestIntegration_StdinIsBoundedToo pins the pipe angle: a document streamed
 // through stdin obeys the same budget as a file path.
 func TestIntegration_StdinIsBoundedToo(t *testing.T) {
-	prev := stdin
-	t.Cleanup(func() { stdin = prev })
-	stdin = strings.NewReader(sixCells)
+	t.Parallel()
 
-	_, err := runCLI(t, overBudgetArgs("render", "-")...)
+	_, err := runPiped(t, sixCells, overBudgetArgs("render", "-")...)
 	require.ErrorIs(t, err, tsvsheet.ErrDocTooLarge)
 
-	stdin = strings.NewReader(sixCells)
-	out, err := runCLI(t, raisedArgs("render", "-")...)
+	out, err := runPiped(t, sixCells, raisedArgs("render", "-")...)
 	require.NoError(t, err)
 	assert.Contains(t, out, "7")
 }
@@ -109,19 +105,16 @@ func TestIntegration_StdinIsBoundedToo(t *testing.T) {
 // through the full flag-parsing path.
 func TestIntegration_TUIRoutesByBudgetThroughTheFullCLI(t *testing.T) {
 	var gotModel tea.Model
-	withRunProgram(t, func(m tea.Model, _ io.Reader, _ io.Writer) error {
-		gotModel = m
-		return nil
-	})
+	env := processEnv()
+	env.Terminal = capturing(&gotModel)
+	open := func(args []string) error { return Command(env).Run(t.Context(), append([]string{name}, args...)) }
 	path := writeTemp(t, "six.tsvt", sixCells)
 
-	_, err := runCLI(t, overBudgetArgs("tui", path)...)
-	require.NoError(t, err)
+	require.NoError(t, open(overBudgetArgs("tui", path)))
 	_, isPager := gotModel.(tui.Pager)
 	assert.True(t, isPager, "a tight budget pages, got %T", gotModel)
 
-	_, err = runCLI(t, raisedArgs("tui", path)...)
-	require.NoError(t, err)
+	require.NoError(t, open(raisedArgs("tui", path)))
 	_, isPager = gotModel.(tui.Pager)
 	assert.False(t, isPager, "a raised budget edits, got %T", gotModel)
 }

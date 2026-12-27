@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"bytes"
-	"context"
 	"strings"
 	"testing"
 
@@ -23,42 +21,21 @@ func TestMissingArgument_ShowsHelpInsteadOfLoggingAnError(t *testing.T) {
 	// reported one level down — the same way, with the same help.
 	for _, cmd := range [][]string{{cmdData}, {cmdExplain}, {cmdComplete}, {cmdTUI}, {cmdServe, cmdServeSheet}} {
 		t.Run(strings.Join(cmd, " "), func(t *testing.T) {
-			withStdin(t, "")
-
-			out, err := runCLI(t, cmd...)
+			out, help, err := run(t, "", cmd...)
 			require.ErrorIs(t, err, constants.ErrUsage, "a usage mistake, not a runtime failure")
-			assert.Contains(t, out, "USAGE:", "the command's own help is printed")
-			assert.Contains(t, out, cmd[len(cmd)-1], "and it is the help for THIS command")
+			assert.Empty(t, out, "the output can be a pipe, so it stays empty")
+			assert.Contains(t, help, "USAGE:", "the command's own help is printed")
+			assert.Contains(t, help, cmd[len(cmd)-1], "and it is the help for THIS command")
 			assert.Equal(t, exitSyntaxError, exitCode(err), "exits non-zero")
 		})
 	}
-}
-
-// TestMissingArgument_IsNotLogged pins the other half: the top level must not
-// log a usage error, because its help has already been shown.
-func TestMissingArgument_IsNotLogged(t *testing.T) {
-	prev := stderr
-	var logged bytes.Buffer
-	stderr = &logged
-	t.Cleanup(func() { stderr = prev })
-
-	withStdin(t, "")
-	cmd := Command("test")
-	cmd.Writer = &bytes.Buffer{}
-	err := cmd.Run(context.Background(), []string{name, cmdData})
-	require.ErrorIs(t, err, constants.ErrUsage)
-
-	assert.Equal(t, exitSyntaxError, exitCode(err))
-	assert.NotContains(t, logged.String(), "level=ERROR", "nothing is logged for a usage mistake")
 }
 
 // TestEval_MissingExpressionShowsHelpEvenFromStdin covers the deep case: eval's
 // expression may arrive on stdin, so it is not known to be absent until stdin
 // has been read — the answer is still the help.
 func TestEval_MissingExpressionShowsHelpEvenFromStdin(t *testing.T) {
-	withStdin(t, "   \n")
-
-	out, err := runCLI(t, cmdEval)
+	_, help, err := run(t, "   \n", cmdEval)
 	require.ErrorIs(t, err, constants.ErrUsage)
-	assert.Contains(t, out, "USAGE:")
+	assert.Contains(t, help, "USAGE:")
 }

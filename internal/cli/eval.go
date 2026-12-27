@@ -2,12 +2,11 @@ package cli
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"github.com/tsvsheet/go-tsvsheet"
+	"github.com/tsvsheet/go-tsvsheet/render"
 	"github.com/urfave/cli/v3"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
@@ -22,12 +21,12 @@ type evalArg string
 type evalExpr string
 
 // runEval computes a single formula/expression and writes its value to stdout,
-// followed by a newline. The expression comes from arg, or from stdin when arg
+// followed by a newline. A formula with more than one value writes its grid as TSV. The expression comes from arg, or from stdin when arg
 // is empty (unix discipline). A leading '=' is optional. The expression is
 // wrapped as the sole cell of a one-cell sheet and computed, so it may use any
 // function or operator the engine supports; a reference to another cell has no
 // surrounding grid to resolve against and yields #REF!, which is correct.
-func runEval(streams Streams, arg evalArg, limits tsvsheet.Limits, fetcher tsvsheet.Fetcher) error {
+func runEval(streams Streams, arg evalArg, x computation) error {
 	expr, err := resolveExpr(streams.In, arg)
 	if err != nil {
 		return err
@@ -36,11 +35,16 @@ func runEval(streams Streams, arg evalArg, limits tsvsheet.Limits, fetcher tsvsh
 	if err != nil {
 		return err
 	}
-	grid := parsed.ComputeWith(tsvsheet.ComputeOptions{At: time.Now(), Limits: limits, Fetcher: fetcher})
-	if _, err := fmt.Fprintln(streams.Out, grid[0][0]); err != nil {
-		return tsvsheet.ErrWriteFile.With(err)
+	return writeEvaluated(streams.Out, parsed.ComputeWith(x.options("")))
+}
+
+// writeEvaluated writes the grid of a one-cell sheet. The grid grows when the formula has
+// more than one value. A lone value is written verbatim, so it can hold line breaks.
+func writeEvaluated(w io.Writer, grid tsvsheet.Grid) error {
+	if len(grid) == 1 && len(grid[0]) == 1 {
+		return writeLine(w, outputLine(grid[0][0]))
 	}
-	return nil
+	return render.All(grid, tsvsheet.View{}).Write(w, render.TSV)
 }
 
 // resolveExpr resolves the expression to compute: arg when non-empty, otherwise
@@ -59,14 +63,14 @@ func resolveExpr(in io.Reader, arg evalArg) (evalExpr, error) {
 	if expr == "" {
 		return "", constants.ErrMissingArgument.With(nil, "argument", "expression")
 	}
-	if strings.ContainsAny(expr, "\t\n") {
+	if strings.ContainsAny(expr, "\t\n\r") {
 		return "", constants.ErrMultiCellExpression.With(nil)
 	}
 	return evalExpr(expr), nil
 }
 
 // evalCommand builds the `eval` command.
-func evalCommand() *cli.Command {
+func evalCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      cmdEval,
 		Usage:     "Compute a single formula or expression and print its value.",
@@ -83,22 +87,12 @@ Examples:
   tsv eval '=1+2'          # 3
   tsv eval 'SUM(1,2,3)'    # 6
   tsv eval '1/0'           # #DIV/0!
+  tsv eval 'sequence(3)'   # 1, 2 and 3, one on each line
   echo '=2^10' | tsv eval  # 1024
   tsv eval --data ./data '=importcell("rate.tsv")'`,
-		Flags: append(importFlags(), dataFlags()...),
-		Action: func(_ context.Context, c *cli.Command) error {
-			base, closeData, err := resolveData(c)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = closeData() }()
-			fetcher, _, err := resolveImport(c, base)
-			if err != nil {
-				return err
-			}
-			streams := Streams{In: stdin, Out: c.Root().Writer, Err: stderr}
-			return withUsageHelp(c,
-				runEval(streams, evalArg(positional(c.Args().Slice()).text(0)), maxCellsLimits(c), fetcher))
-		},
+		Flags: computeFlags(),
+		Action: env.computing(1, func(ctx context.Context, c *cli.Command, x computation) error {
+			return withUsageHelp(c, runEval(env.streams(ctx), evalArg(c.Args().First()), x))
+		}),
 	}
 }

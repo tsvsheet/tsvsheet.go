@@ -1,15 +1,12 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/assert"
@@ -20,69 +17,89 @@ import (
 	"github.com/tsvsheet/tsvsheet.go/internal/tui"
 )
 
-// withRunProgram swaps the tea program runner for a test double.
-func withRunProgram(t *testing.T, fn func(tea.Model, io.Reader, io.Writer) error) {
-	t.Helper()
-	prev := runProgram
-	runProgram = fn
-	t.Cleanup(func() { runProgram = prev })
+// framing is a terminal that gives a model a size and keeps its first frame, while the
+// source of the pager is still open.
+func framing(frame *string) Terminal {
+	return func(_ context.Context, model tea.Model, _ io.Reader, _ io.Writer) error {
+		sized, _ := model.Update(tea.WindowSizeMsg{Width: 80, Height: 10})
+		*frame = sized.View()
+		return nil
+	}
 }
 
-func TestRunTUI_LoadsAndRuns(t *testing.T) {
-	var gotModel tea.Model
-	withRunProgram(t, func(m tea.Model, _ io.Reader, _ io.Writer) error {
-		gotModel = m
+// capturing is a terminal that keeps the model that it is given.
+func capturing(model *tea.Model) Terminal {
+	return func(_ context.Context, m tea.Model, _ io.Reader, _ io.Writer) error {
+		*model = m
 		return nil
-	})
+	}
+}
 
-	streams := Streams{In: strings.NewReader(""), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
-	require.NoError(t, runTUI(streams, tuiConfig{source: sheetFile(t)}))
-	assert.NotNil(t, gotModel)
+// paged opens a sheet with a budget that any real sheet exceeds.
+func paged(source sourcePath) editorConfig {
+	cfg := editing(source)
+	cfg.compute.limits = tinyLimits()
+	return cfg
 }
 
 func TestRunTUI_RequiresFile(t *testing.T) {
 	t.Parallel()
 
-	err := runTUI(Streams{In: strings.NewReader("")}, tuiConfig{source: "-"})
-	require.Error(t, err)
-	assert.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
+	assert.ErrorIs(t, runTUI(t.Context(), processEnv(), editing("-")), tsvsheet.ErrInvalidValue)
 }
 
-func TestRunTUI_ProgramError(t *testing.T) {
-	withRunProgram(t, func(tea.Model, io.Reader, io.Writer) error {
-		return errors.New("tea boom")
-	})
+func TestRunTUI_ReportsTheErrorOfTheTerminal(t *testing.T) {
+	t.Parallel()
 
-	err := runTUI(Streams{In: strings.NewReader(""), Out: &bytes.Buffer{}}, tuiConfig{source: sheetFile(t)})
-	require.Error(t, err)
+	env := processEnv()
+	env.Terminal = func(context.Context, tea.Model, io.Reader, io.Writer) error { return assert.AnError }
+	require.ErrorIs(t, runTUI(t.Context(), env, editing(sheetFile(t))), assert.AnError)
+	assert.ErrorIs(t, runTUI(t.Context(), env, paged(overBudgetFile(t))), assert.AnError)
 }
 
+// TestRunTUI_BadRefreshSpec proves that a malformed --refresh-interval fails before the
+// terminal starts.
 func TestRunTUI_BadRefreshSpec(t *testing.T) {
 	t.Parallel()
 
-	// A malformed --refresh-interval fails before the program runs: runTUI
-	// surfaces the buildRefresh error rather than starting the editor.
-	err := runTUI(
-		Streams{In: strings.NewReader(""), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
-		tuiConfig{source: sheetFile(t), refresh: "garbage!!!"},
-	)
-	require.Error(t, err)
+	var model tea.Model
+	env := processEnv()
+	env.Terminal = capturing(&model)
+	err := Command(
+		env,
+	).Run(t.Context(), []string{name, cmdTUI, "--" + flagRefreshInterval, "garbage!!!", string(sheetFile(t))})
+	require.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
+	assert.Nil(t, model)
 }
 
-func TestTUICommand_Integration(t *testing.T) {
-	withRunProgram(t, func(tea.Model, io.Reader, io.Writer) error { return nil })
+// TestRunTUI_QuitsOnInput runs the editor and the pager in the real terminal program.
+func TestRunTUI_QuitsOnInput(t *testing.T) {
+	t.Parallel()
 
-	cmd := tuiCommand()
-	err := cmd.Run(context.Background(), []string{cmdTUI, string(sheetFile(t))})
-	require.NoError(t, err)
+	for _, cfg := range []editorConfig{editing(sheetFile(t)), paged(overBudgetFile(t))} {
+		env := processEnv()
+		env.In = strings.NewReader("q")
+		assert.NoError(t, runTUI(t.Context(), env, cfg))
+	}
 }
 
-func TestDefaultRunProgram_QuitsOnInput(t *testing.T) {
-	// Drive the real (unswapped) runProgram headlessly: feed "q" so the model
-	// quits and Run returns, exercising the default tea.Program path without a
-	// TTY.
-	streams := Streams{In: strings.NewReader("q"), Out: io.Discard, Err: io.Discard}
-	require.NoError(t, runTUI(streams, tuiConfig{source: sheetFile(t)}))
+// TestRunTUI_PagesAnOverBudgetDocument pins the 016 routing: a document over
+// the resident cell budget runs the view-only pager, never the editor — and
+// the same file under default limits still gets the editor, so the budget is
+// the only thing that decides.
+func TestRunTUI_PagesAnOverBudgetDocument(t *testing.T) {
+	t.Parallel()
+
+	var model tea.Model
+	env := processEnv()
+	env.Terminal = capturing(&model)
+	source := overBudgetFile(t)
+
+	require.NoError(t, runTUI(t.Context(), env, paged(source)))
+	assert.IsType(t, tui.Pager{}, model)
+
+	require.NoError(t, runTUI(t.Context(), env, editing(source)))
+	assert.IsType(t, tui.Model{}, model)
 }
 
 // tinyLimits is a cell budget small enough that any real sheet file pages.
@@ -99,60 +116,18 @@ func overBudgetFile(t *testing.T) sourcePath {
 	return sourcePath(path)
 }
 
-// TestRunTUI_PagesAnOverBudgetDocument pins the 016 routing: a document over
-// the resident cell budget runs the view-only pager, never the editor — and
-// the same file under default limits still gets the editor, so the budget is
-// the only thing that decides.
-func TestRunTUI_PagesAnOverBudgetDocument(t *testing.T) {
-	var gotModel tea.Model
-	withRunProgram(t, func(m tea.Model, _ io.Reader, _ io.Writer) error {
-		gotModel = m
-		return nil
-	})
-	streams := Streams{In: strings.NewReader(""), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
-	source := overBudgetFile(t)
-
-	require.NoError(t, runTUI(streams, tuiConfig{source: source, limits: tinyLimits()}))
-	_, isPager := gotModel.(tui.Pager)
-	assert.True(t, isPager, "over budget must page, got %T", gotModel)
-
-	require.NoError(t, runTUI(streams, tuiConfig{source: source}))
-	_, isPager = gotModel.(tui.Pager)
-	assert.False(t, isPager, "the same file in budget must edit, got %T", gotModel)
-}
-
-// TestRunTUI_PagerEndToEndQuits drives the over-budget path through the real
-// tea program headlessly: "q" ends it cleanly (frame content is pinned at the
-// model level in the tui package; a headless run may quit before rendering).
-func TestRunTUI_PagerEndToEndQuits(t *testing.T) {
-	streams := Streams{In: strings.NewReader("q"), Out: io.Discard, Err: io.Discard}
-	require.NoError(t, runTUI(streams, tuiConfig{source: overBudgetFile(t), limits: tinyLimits()}))
-}
-
-// framingRunner substitutes runProgram with a runner that sizes the model and
-// captures its first rendered frame — inside the program run, while the
-// pager's source file is still open.
-func framingRunner(t *testing.T, frame *string) func(tea.Model, io.Reader, io.Writer) error {
-	t.Helper()
-	return func(m tea.Model, _ io.Reader, _ io.Writer) error {
-		sized, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 10})
-		*frame = sized.(tui.Pager).View()
-		return nil
-	}
-}
-
 // TestRunTUI_PagerCarriesTheCallersLimits kills the adversary's surviving
 // mutation: the pager's ComputeOptions must carry cfg.limits, so a formula
 // over the touched-cells budget answers #LIMIT! in the frame — zeroed options
 // would fall back to DefaultLimits and compute it.
 func TestRunTUI_PagerCarriesTheCallersLimits(t *testing.T) {
 	var frame string
-	withRunProgram(t, framingRunner(t, &frame))
+	env := processEnv()
+	env.Terminal = framing(&frame)
 	path := filepath.Join(t.TempDir(), "limited.tsvt")
 	require.NoError(t, os.WriteFile(path, []byte("=A2+A3\n1\n2\n"), 0o600))
 
-	streams := Streams{In: strings.NewReader(""), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
-	require.NoError(t, runTUI(streams, tuiConfig{source: sourcePath(path), limits: tinyLimits()}))
+	require.NoError(t, runTUI(t.Context(), env, paged(sourcePath(path))))
 	assert.Contains(t, frame, "#LIMIT!",
 		"the one-cell touched budget must refuse the two-cell walk")
 }
@@ -170,15 +145,17 @@ func (r *recordingFetcher) Fetch(_ tsvsheet.ImportURL, accept tsvsheet.MediaType
 // cfg.fetcher — zeroed options carry a nil Fetcher and answer #IMPORT!.
 func TestRunTUI_PagerCarriesTheCallersFetcher(t *testing.T) {
 	var frame string
-	withRunProgram(t, framingRunner(t, &frame))
+	env := processEnv()
+	env.Terminal = framing(&frame)
 	path := filepath.Join(t.TempDir(), "imported.tsvt")
 	require.NoError(t, os.WriteFile(path, []byte("=importcell(\"https://x/v\")\nx\n"), 0o600))
 
 	fetcher := &recordingFetcher{}
 	limits := tsvsheet.DefaultLimits()
 	limits.ResidentCells = 1
-	streams := Streams{In: strings.NewReader(""), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
-	require.NoError(t, runTUI(streams, tuiConfig{source: sourcePath(path), limits: limits, fetcher: fetcher}))
+	cfg := editing(sourcePath(path))
+	cfg.compute.limits, cfg.compute.fetcher = limits, fetcher
+	require.NoError(t, runTUI(t.Context(), env, cfg))
 	assert.True(t, fetcher.called, "the import must fetch through the injected fetcher")
 	assert.Contains(t, frame, "42", "the fetched value renders in the window")
 }
@@ -193,26 +170,6 @@ func TestOpenWindowed_StdinPassesThrough(t *testing.T) {
 	assert.Nil(t, closeSource)
 }
 
-// TestOpenWindowed_InBudgetIsNilAndClosesTheFile pins the common case: an
-// in-budget file reports nothing windowed, and the descriptor it probed with
-// is closed — proven through the captured file, not asserted by comment.
-func TestOpenWindowed_InBudgetIsNilAndClosesTheFile(t *testing.T) {
-	prev := statSource
-	t.Cleanup(func() { statSource = prev })
-	var captured *os.File
-	statSource = func(f *os.File) (byteSize, time.Time, error) {
-		captured = f
-		return prev(f)
-	}
-
-	windowed, _, closeSource := openWindowed(sheetFile(t), tsvsheet.DefaultLimits())
-	assert.Nil(t, windowed)
-	assert.Nil(t, closeSource)
-	require.NotNil(t, captured)
-	_, statErr := captured.Stat()
-	assert.ErrorIs(t, statErr, os.ErrClosed, "the in-budget probe must close its descriptor")
-}
-
 // TestOpenWindowed_MissingFileFallsThrough pins the fall-through contract: a
 // file the probe cannot open reports nothing windowed, and runTUI surfaces
 // loadEditable's own pre-016 sentinel.
@@ -224,7 +181,7 @@ func TestOpenWindowed_MissingFileFallsThrough(t *testing.T) {
 	assert.Nil(t, windowed)
 	assert.Nil(t, closeSource)
 
-	err := runTUI(Streams{In: strings.NewReader("")}, tuiConfig{source: absent})
+	err := runTUI(t.Context(), processEnv(), editing(absent))
 	assert.ErrorIs(t, err, constants.ErrOpenFile)
 }
 
@@ -240,52 +197,35 @@ func TestOpenWindowed_DirectoryKeepsTheOldErrorSurface(t *testing.T) {
 	assert.Nil(t, windowed)
 	assert.Nil(t, closeSource)
 
-	err := runTUI(Streams{In: strings.NewReader("")}, tuiConfig{source: dir})
+	err := runTUI(t.Context(), processEnv(), editing(dir))
 	assert.ErrorIs(t, err, constants.ErrOpenFile)
 }
 
-// TestOpenWindowed_StatFailureClosesTheFile forces the stat branch through the
-// seam and proves the fall-through leaks no descriptor: after the failure the
-// captured file is already closed and nothing windowed is reported.
-func TestOpenWindowed_StatFailureClosesTheFile(t *testing.T) {
-	prev := statSource
-	t.Cleanup(func() { statSource = prev })
-	var captured *os.File
-	statSource = func(f *os.File) (byteSize, time.Time, error) {
-		captured = f
-		return 0, time.Time{}, assert.AnError
+// TestWindowOf_ClosesAFileThatItDoesNotPage proves that no descriptor stays open when a
+// sheet is in budget, when its state is not known, or when the engine refuses a line.
+func TestWindowOf_ClosesAFileThatItDoesNotPage(t *testing.T) {
+	t.Parallel()
+
+	small, err := os.Stat(string(sheetFile(t)))
+	require.NoError(t, err)
+	long := strings.Repeat("a", (1<<20)+2) + "\n"
+	longInfo, err := os.Stat(writeTemp(t, "long.tsvt", long))
+	require.NoError(t, err)
+	for title, f := range map[string]fakeWindow{
+		"in budget":      {FileInfo: small, ReaderAt: strings.NewReader(sampleSheet)},
+		"no state":       {err: assert.AnError},
+		"a refused line": {FileInfo: longInfo, ReaderAt: strings.NewReader(long)},
+	} {
+		isClosed := false
+		f.closed = &isClosed
+		windowed, drift, closeSource := windowOf(f, tsvsheet.DefaultLimits())
+		assert.Nil(t, windowed, title)
+		assert.Nil(t, drift, title)
+		assert.Nil(t, closeSource, title)
+		assert.True(t, isClosed, title)
 	}
 
-	windowed, _, closeSource := openWindowed(overBudgetFile(t), tinyLimits())
-	assert.Nil(t, windowed)
-	assert.Nil(t, closeSource)
-	require.NotNil(t, captured)
-	_, statErr := captured.Stat()
-	assert.ErrorIs(t, statErr, os.ErrClosed, "the failed probe must close its descriptor")
-}
-
-// TestOpenWindowed_ScanRefusalFallsThroughClosed pins the engine-error branch
-// with a real refusal — a line past the engine's scan ceiling — and proves the
-// fall-through closes the descriptor while runTUI surfaces the editable
-// path's own refusal for the same file.
-func TestOpenWindowed_ScanRefusalFallsThroughClosed(t *testing.T) {
-	prev := statSource
-	t.Cleanup(func() { statSource = prev })
-	var captured *os.File
-	statSource = func(f *os.File) (byteSize, time.Time, error) {
-		captured = f
-		return prev(f)
-	}
-
-	path := filepath.Join(t.TempDir(), "longline.tsvt")
-	require.NoError(t, os.WriteFile(path, append(bytes.Repeat([]byte("a"), (1<<20)+2), '\n'), 0o600))
-	windowed, _, closeSource := openWindowed(sourcePath(path), tsvsheet.DefaultLimits())
-	assert.Nil(t, windowed)
-	assert.Nil(t, closeSource)
-	require.NotNil(t, captured)
-	_, statErr := captured.Stat()
-	assert.ErrorIs(t, statErr, os.ErrClosed, "the failed probe must close its descriptor")
-
-	err := runTUI(Streams{In: strings.NewReader("")}, tuiConfig{source: sourcePath(path)})
-	assert.ErrorIs(t, err, tsvsheet.ErrReadInput, "the refusal is loadEditable's own")
+	refused := editing(sourcePath(writeTemp(t, "long.tsvt", long)))
+	err = runTUI(t.Context(), processEnv(), refused)
+	assert.ErrorIs(t, err, tsvsheet.ErrReadInput, "the refusal is the one of the editor")
 }

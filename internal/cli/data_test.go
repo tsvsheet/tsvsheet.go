@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,7 +13,6 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
-	"github.com/tsvsheet/tsvsheet.go/internal/dataserve"
 	"github.com/tsvsheet/tsvsheet.go/internal/importer"
 )
 
@@ -36,9 +37,9 @@ func runResolveData(t *testing.T, args ...string) (importer.DataBase, error) {
 	cmd := &cli.Command{
 		Name:  "x",
 		Flags: dataFlags(),
-		Action: func(_ context.Context, c *cli.Command) error {
+		Action: func(ctx context.Context, c *cli.Command) error {
 			var closeData dataCloser
-			base, closeData, gotErr = resolveData(c)
+			base, closeData, gotErr = processEnv().resolveData(ctx, c)
 			if closeData != nil {
 				_ = closeData()
 			}
@@ -108,51 +109,19 @@ func TestDataSpec_DistinguishesURLsFromPaths(t *testing.T) {
 	}
 }
 
-func TestStartScopedData_UnbindableAddressPropagates(t *testing.T) {
-	t.Parallel()
-
-	// Exercised through the exported server so the failure path is the real one.
-	_, err := dataserve.Start(dataserve.Root(dataDir(t)), "127.0.0.1:-1")
-	require.ErrorIs(t, err, constants.ErrDataListen)
-}
-
 // TestData_MissingDirectoryShowsHelp pins that the required directory is
 // answered with the command's help rather than a log line; the guard lives in
 // the Action, where the command is in hand to print it.
 func TestData_MissingDirectoryShowsHelp(t *testing.T) {
-	out, err := runCLI(t, cmdData)
+	_, help, err := run(t, "", cmdData)
 	require.ErrorIs(t, err, constants.ErrUsage)
-	assert.Contains(t, out, "<dir>", "the help names the argument that was missing")
+	assert.Contains(t, help, "<dir>", "the help names the argument that was missing")
 }
 
-func TestRunData_ServesUntilTheContextIsCancelled(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	require.NoError(t, runData(ctx, dataConfig{root: dataserve.Root(dataDir(t)), host: "127.0.0.1"}))
-}
-
-func TestDataCommand_RunsThroughTheRootCommand(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	cmd := Command("test")
-	require.NoError(t, cmd.Run(ctx, []string{name, cmdData, "--port", "0", dataDir(t)}))
-}
-
-// TestRender_RelativeReferenceResolvesAgainstAScopedServer is the end-to-end
-// acceptance: a sheet whose only data reference is a bare name, rendered with
-// --data and NO import flags at all.
 func TestRunData_MistypedDirectoryFailsBeforeServing(t *testing.T) {
 	t.Parallel()
 
-	err := runData(context.Background(), dataConfig{
-		root: dataserve.Root(filepath.Join(t.TempDir(), "typo")),
-		host: "127.0.0.1",
-	})
+	_, err := runCLI(t, cmdData, filepath.Join(t.TempDir(), "typo"))
 	require.ErrorIs(t, err, constants.ErrDataRoot)
 }
 
@@ -177,12 +146,6 @@ func TestLoopbackBase_ResolvesWithoutParsing(t *testing.T) {
 	assert.True(t, base.Configured())
 }
 
-// TestExplain_ReportsWhereAnImportWent is the diagnostic contract: every import
-// failure is the same opaque #IMPORT! in the grid, so explain is the only place
-// an author can see the resolved URL or the specific reason.
-// TestRender_LocalAndRemoteBasesComputeIdentically is the portability claim
-// made concrete: one unedited sheet, two different bases, byte-identical
-// output. If the sheet carried any transport detail this could not hold.
 // TestData_ScopedServerIsGoneAfterItsRunEnds pins the lifetime directly: the
 // base a scoped server published must stop answering once the run's closer
 // fires. A leaked listener would keep the directory readable by every process
@@ -197,9 +160,9 @@ func TestData_ScopedServerIsGoneAfterItsRunEnds(t *testing.T) {
 	cmd := &cli.Command{
 		Name:  "x",
 		Flags: dataFlags(),
-		Action: func(_ context.Context, c *cli.Command) error {
+		Action: func(ctx context.Context, c *cli.Command) error {
 			var err error
-			base, closeData, err = resolveData(c)
+			base, closeData, err = processEnv().resolveData(ctx, c)
 			return err
 		},
 	}
@@ -218,5 +181,39 @@ func TestData_ScopedServerIsGoneAfterItsRunEnds(t *testing.T) {
 	require.ErrorIs(t, err, constants.ErrImportFetch, "nothing is listening once the run ends")
 }
 
-// TestRender_ScopedServerIsClosedOnAnErrorExit covers the other exit path: the
-// deferred close must run when the command FAILS, not only when it succeeds.
+// TestResolveData_ReportsAListenerThatDoesNotOpen proves that the command stops when its
+// data server has no port.
+func TestResolveData_ReportsAListenerThatDoesNotOpen(t *testing.T) {
+	t.Parallel()
+
+	env := processEnv()
+	env.Listen = func(string, string) (net.Listener, error) { return nil, assert.AnError }
+	err := Command(env).Run(t.Context(), []string{name, cmdEval, "--" + flagData, dataDir(t), "1"})
+	require.ErrorIs(t, err, constants.ErrListen)
+	assert.ErrorIs(t, err, assert.AnError)
+}
+
+// TestPublish_AnswersOnlyThisComputer proves that a web page cannot read the directory of
+// a running command under a name of its own.
+func TestPublish_AnswersOnlyThisComputer(t *testing.T) {
+	t.Parallel()
+
+	sheet := writeTemp(t, "s.tsvt", "1\n")
+	server := started(t, cmdServe, cmdServeSheet, "--"+flagData, dataDir(t), sheet)
+	assert.Equal(t, scopedAddress, server.requested, "the first listener is the one of --data")
+	assert.Equal(t, http.StatusOK, server.get(t, "/one.tsv").status)
+	foreign := server.ask(t, http.MethodGet, "/one.tsv", "", "attacker.example", nil)
+	assert.Equal(t, http.StatusMisdirectedRequest, foreign.status)
+	require.NoError(t, server.stop())
+}
+
+// TestData_PublishesADirectory proves the command over HTTP.
+func TestData_PublishesADirectory(t *testing.T) {
+	t.Parallel()
+
+	server := started(t, cmdData, dataDir(t))
+	assert.Equal(t, "127.0.0.1:0", server.requested)
+	assert.Equal(t, "42\n", server.get(t, "/one.tsv").body)
+	require.NoError(t, server.stop())
+	assert.Contains(t, server.logs.String(), "serving data")
+}

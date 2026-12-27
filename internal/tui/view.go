@@ -167,7 +167,8 @@ func clip(s displayText) string {
 // isErrorValue reports whether a cell value is a spreadsheet error value.
 func isErrorValue(value displayText) bool {
 	switch tsvsheet.ErrorValue(value) {
-	case tsvsheet.ErrRef, tsvsheet.ErrValue, tsvsheet.ErrName, tsvsheet.ErrDiv, tsvsheet.ErrCirc:
+	case tsvsheet.ErrRef, tsvsheet.ErrValue, tsvsheet.ErrName, tsvsheet.ErrDiv, tsvsheet.ErrCirc,
+		tsvsheet.ErrNA, tsvsheet.ErrNum, tsvsheet.ErrNull, tsvsheet.ErrSpill, tsvsheet.ErrImport, tsvsheet.ErrLimit:
 		return true
 	default:
 		return false

@@ -47,8 +47,7 @@ func TestRunCheck_FileMissing(t *testing.T) {
 }
 
 func TestCLI_CheckClean(t *testing.T) {
-	withStdin(t, sampleSheet)
-	_, err := runCLI(t, cmdCheck)
+	_, err := runPiped(t, sampleSheet, cmdCheck)
 	require.NoError(t, err)
 }
 
@@ -165,4 +164,32 @@ func TestRunCheckNamedValuesVerdictsSurface(t *testing.T) {
 	assert.Contains(t, errBuf.String(), "B1: name x is already bound at A1")
 	assert.Contains(t, errBuf.String(), "C1: unknown name: @Missing")
 	assert.Contains(t, errBuf.String(), "A1: name X is bound but never used")
+}
+
+// TestCheckReportsDirectiveFindingsByLine proves check reads the `#.` lines a
+// plain sheet drops, and addresses each finding where it lives: a cell finding
+// by its cell, a directive finding by its line.
+func TestCheckReportsDirectiveFindingsByLine(t *testing.T) {
+	t.Parallel()
+
+	streams, _, errOut := streamsWith("#.hide\trows(3)\nname\t=BADFN(1)\n")
+	err := runCheck(streams, checkSources{"-"}, tsvsheet.DefaultLimits())
+	require.Error(t, err)
+
+	assert.Contains(t, errOut.String(), "line 1: ", "a directive finding is addressed by its line")
+	assert.Contains(t, errOut.String(), "range(3:3)", "and names the spelling it wanted")
+	assert.Contains(t, errOut.String(), "B1: unknown function", "a cell finding is still addressed by its cell")
+}
+
+// TestRunCheckNamesEachSheetThatItCannotCheck proves that a reader of a run over many
+// sheets learns which of them failed, and why.
+func TestRunCheckNamesEachSheetThatItCannotCheck(t *testing.T) {
+	t.Parallel()
+
+	broken := writeTemp(t, "broken.tsvt", "=sum(\n")
+	streams, _, errOut := streamsWith("")
+	err := runCheck(streams, checkSources{"/no/such.tsvt", sourcePath(broken)}, tsvsheet.DefaultLimits())
+	require.ErrorIs(t, err, tsvsheet.ErrSyntax)
+	assert.Contains(t, errOut.String(), "/no/such.tsvt:")
+	assert.Contains(t, errOut.String(), broken+":syntax error")
 }

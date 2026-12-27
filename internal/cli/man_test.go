@@ -118,7 +118,7 @@ func TestManProse(t *testing.T) {
 func TestRunMan_WriteError(t *testing.T) {
 	t.Parallel()
 
-	err := runMan(failWriter{}, Command("test"))
+	err := runMan(failWriter{}, Command(processEnv()))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, constants.ErrManPage)
 }
@@ -145,7 +145,7 @@ func TestManPageCoversSubcommandFlags(t *testing.T) {
 	t.Parallel()
 	// roff escapes every hyphen, so compare against the unescaped text a
 	// reader effectively sees rather than the wire form.
-	page := strings.ReplaceAll(manPage(Command("test")), `\-`, "-")
+	page := strings.ReplaceAll(manPage(Command(processEnv())), `\-`, "-")
 	for _, heading := range []string{`.SS "sheet"`, `.SS "api"`} {
 		assert.Contains(t, page, heading, "each subcommand gets its own entry")
 	}

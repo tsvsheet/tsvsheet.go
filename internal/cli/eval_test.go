@@ -31,6 +31,8 @@ func TestRunEval(t *testing.T) {
 		{name: "divide by zero", arg: "1/0", want: "#DIV/0!\n"},
 		{name: "cell reference out of grid", arg: "A2", want: "#REF!\n"},
 		{name: "surrounding whitespace", arg: "  =2^10  ", want: "1024\n"},
+		{name: "a value with a line break", arg: "concat(1,char(10),2)", want: "1\n2\n"},
+		{name: "a column of values", arg: "sequence(3)", want: "1\n2\n3\n"},
 		{name: "from stdin", arg: "", in: "=SUM(4,5)\n", want: "9\n"},
 		{name: "from stdin without equals", arg: "", in: "3*3\n", want: "9\n"},
 	}
@@ -39,7 +41,7 @@ func TestRunEval(t *testing.T) {
 			t.Parallel()
 
 			streams, out, _ := streamsWith(tc.in)
-			require.NoError(t, runEval(streams, evalArg(tc.arg), tsvsheet.DefaultLimits(), nil))
+			require.NoError(t, runEval(streams, evalArg(tc.arg), plain()))
 			assert.Equal(t, tc.want, out.String())
 		})
 	}
@@ -66,7 +68,7 @@ func TestRunEval_EmptyInput(t *testing.T) {
 			t.Parallel()
 
 			streams, _, _ := streamsWith(tc.in)
-			err := runEval(streams, evalArg(tc.arg), tsvsheet.DefaultLimits(), nil)
+			err := runEval(streams, evalArg(tc.arg), plain())
 			require.Error(t, err)
 			assert.ErrorIs(t, err, constants.ErrMissingArgument)
 		})
@@ -79,7 +81,7 @@ func TestRunEval_SyntaxError(t *testing.T) {
 	t.Parallel()
 
 	streams, _, _ := streamsWith("")
-	err := runEval(streams, evalArg("1+"), tsvsheet.DefaultLimits(), nil)
+	err := runEval(streams, evalArg("1+"), plain())
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrSyntax)
 }
@@ -90,11 +92,11 @@ func TestRunEval_SyntaxError(t *testing.T) {
 func TestRunEval_MultiCellRejected(t *testing.T) {
 	t.Parallel()
 
-	for _, arg := range []string{"1+1\tSUM(9,9)", "1+1\n=99"} {
+	for _, arg := range []string{"1+1\tSUM(9,9)", "1+1\n=99", "1\r2"} {
 		t.Run(arg, func(t *testing.T) {
 			t.Parallel()
 			streams, _, _ := streamsWith("")
-			err := runEval(streams, evalArg(arg), tsvsheet.DefaultLimits(), nil)
+			err := runEval(streams, evalArg(arg), plain())
 			require.Error(t, err)
 			assert.ErrorIs(t, err, constants.ErrMultiCellExpression)
 		})
@@ -106,7 +108,7 @@ func TestRunEval_ReadError(t *testing.T) {
 	t.Parallel()
 
 	streams := Streams{In: failReader{}, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
-	err := runEval(streams, "", tsvsheet.DefaultLimits(), nil)
+	err := runEval(streams, "", plain())
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrReadInput)
 }
@@ -117,7 +119,7 @@ func TestRunEval_WriteError(t *testing.T) {
 	t.Parallel()
 
 	streams := Streams{In: strings.NewReader(""), Out: failWriter{}, Err: &bytes.Buffer{}}
-	err := runEval(streams, evalArg("1+2"), tsvsheet.DefaultLimits(), nil)
+	err := runEval(streams, evalArg("1+2"), plain())
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrWriteFile)
 }
@@ -133,8 +135,7 @@ func TestCLI_Eval(t *testing.T) {
 // TestCLI_EvalStdin proves the command reads the expression from stdin when no
 // positional is given.
 func TestCLI_EvalStdin(t *testing.T) {
-	withStdin(t, "=SUM(1,2,3)\n")
-	out, err := runCLI(t, "eval")
+	out, err := runPiped(t, "=SUM(1,2,3)\n", "eval")
 	require.NoError(t, err)
 	assert.Equal(t, "6\n", out)
 }

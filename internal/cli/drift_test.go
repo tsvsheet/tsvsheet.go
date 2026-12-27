@@ -1,11 +1,10 @@
 package cli
 
 import (
-	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +14,6 @@ import (
 	"github.com/tsvsheet/go-tsvsheet"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
-	"github.com/tsvsheet/tsvsheet.go/internal/tui"
 )
 
 // pagedOpen opens path windowed under tinyLimits and fails the test if the
@@ -104,34 +102,35 @@ func TestRunTUI_WiresTheDriftGuardIntoThePager(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("a\tb\nc\td\n"), 0o600))
 
 	var frame string
-	withRunProgram(t, func(m tea.Model, _ io.Reader, _ io.Writer) error {
+	env := processEnv()
+	env.Terminal = func(ctx context.Context, m tea.Model, in io.Reader, out io.Writer) error {
 		require.NoError(t, os.Truncate(path, 0))
-		sized, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 10})
-		frame = sized.(tui.Pager).View()
-		return nil
-	})
-	streams := Streams{In: strings.NewReader(""), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
-	require.NoError(t, runTUI(streams, tuiConfig{source: sourcePath(path), limits: tinyLimits()}))
+		return framing(&frame)(ctx, m, in, out)
+	}
+	require.NoError(t, runTUI(t.Context(), env, paged(sourcePath(path))))
 	assert.Contains(t, frame, constants.ErrSourceChanged.Error(),
 		"the frame names the change and asks for a reopen")
 	assert.Contains(t, frame, "q quits")
 }
 
+// fakeWindow is an open file of which a test decides the size, the time and the failure.
+type fakeWindow struct {
+	os.FileInfo
+	io.ReaderAt
+	err    error
+	closed *bool
+}
+
+func (f fakeWindow) Stat() (os.FileInfo, error) { return f.FileInfo, f.err }
+func (f fakeWindow) Close() error               { *f.closed = true; return nil }
+
 // TestDriftGuard_StatFailureRefuses pins the guard's third leg: when the held
 // descriptor can no longer be statted at all, the guard refuses with the same
 // reopen sentinel rather than guessing the source is intact.
 func TestDriftGuard_StatFailureRefuses(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gone.tsvt")
-	require.NoError(t, os.WriteFile(path, []byte("a\tb\nc\td\n"), 0o600))
-	_, drift := pagedOpen(t, path)
-	require.NoError(t, drift())
+	t.Parallel()
 
-	prev := statSource
-	t.Cleanup(func() { statSource = prev })
-	statSource = func(*os.File) (byteSize, time.Time, error) {
-		return 0, time.Time{}, assert.AnError
-	}
-	err := drift()
+	err := sourceDrift(fakeWindow{err: assert.AnError}, nil)()
 	assert.ErrorIs(t, err, constants.ErrSourceChanged)
 	assert.ErrorIs(t, err, assert.AnError, "the stat cause stays matchable")
 }

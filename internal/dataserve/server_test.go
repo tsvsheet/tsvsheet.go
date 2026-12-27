@@ -141,53 +141,6 @@ func TestHandler_MissingRootFailsAtConstruction(t *testing.T) {
 	require.ErrorIs(t, err, constants.ErrDataRoot)
 }
 
-func TestStart_MissingRootFailsBeforeBinding(t *testing.T) {
-	t.Parallel()
-
-	_, err := dataserve.Start(dataserve.Root(filepath.Join(t.TempDir(), "absent")), dataserve.LoopbackAny)
-	require.ErrorIs(t, err, constants.ErrDataRoot)
-}
-
-func TestStart_ServesOverLoopbackAndClosesCleanly(t *testing.T) {
-	t.Parallel()
-
-	server, err := dataserve.Start(dataRoot(t), dataserve.LoopbackAny)
-	require.NoError(t, err)
-
-	assert.Regexp(t, `^http://127\.0\.0\.1:\d+/$`, server.Base(), "the base carries the assigned port")
-	assert.Equal(t, "http://"+server.Addr()+"/", server.Base(), "Addr and Base agree on the bound port")
-
-	resp, err := http.Get(server.Base() + "balances.tsv") //nolint:noctx // a loopback probe in a test
-	require.NoError(t, err)
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
-	assert.Equal(t, "Brokerage\t310000\n", string(body))
-
-	require.NoError(t, server.Close())
-
-	// After Close the listener is gone — nothing outlives the command.
-	after, err := http.Get(server.Base() + "balances.tsv") //nolint:noctx // a loopback probe in a test
-	if after != nil {
-		_ = after.Body.Close()
-	}
-	require.Error(t, err)
-}
-
-func TestStart_UnbindableAddress(t *testing.T) {
-	t.Parallel()
-
-	_, err := dataserve.Start(dataRoot(t), "127.0.0.1:-1")
-	require.ErrorIs(t, err, constants.ErrDataListen)
-}
-
-func TestClose_ZeroServerIsSafe(t *testing.T) {
-	t.Parallel()
-
-	// A command that never started a server still defers Close.
-	require.NoError(t, dataserve.Server{}.Close())
-}
-
 func TestHandler_RootRemovedAfterConstructionIsServerError(t *testing.T) {
 	t.Parallel()
 

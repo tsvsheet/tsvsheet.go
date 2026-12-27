@@ -10,12 +10,10 @@ package dataserve
 
 import (
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path"
 	"strings"
-	"time"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 )
@@ -24,71 +22,24 @@ import (
 // os.Root — the same boundary the sheet loader applies to sheet().
 type Root string
 
-// Addr is the address a server binds. Callers pass loopback; the zero port asks
-// the kernel for a free one, so a scoped run needs no port negotiation.
-type Addr string
-
-// LoopbackAny is the default bind: loopback only, kernel-assigned port.
-const LoopbackAny Addr = "127.0.0.1:0"
-
-// headerTimeout bounds how long a client may take to send its request headers,
-// so a stalled peer does not pin a connection open indefinitely.
-const headerTimeout = 10 * time.Second
-
 // MediaType is the Content-Type a published file is served as — the value an
 // IMPORT* handshake matches against.
 type MediaType string
 
-// mediaTypes maps a published file extension to the media type an IMPORT*
-// handshake accepts. A file with any other extension is not served at all —
-// this server publishes tabular data, not a directory.
-var mediaTypes = map[string]MediaType{
-	".tsv": "text/tab-separated-values",
-	".csv": "text/csv",
-}
+// filePath is the path of a request, which names a file under the root.
+type filePath string
 
-// Server is a running data server. Base is what a --data-configured Fetcher
-// resolves relative references against.
-type Server struct {
-	listener net.Listener
-	server   *http.Server
-	base     string
-}
-
-// Start publishes root at addr and returns the running server. The returned
-// Base carries the port the kernel actually assigned, so nothing downstream —
-// and nothing inside a sheet — has to know it in advance.
-func Start(root Root, addr Addr) (Server, error) {
-	handler, err := Handler(root)
-	if err != nil {
-		return Server{}, err
+// mediaTypeOf returns the media type that an IMPORT* handshake accepts for a file. A file
+// with any other extension is not served at all — this server publishes tabular data, not
+// a directory.
+func mediaTypeOf(name filePath) (MediaType, bool) {
+	switch strings.ToLower(path.Ext(string(name))) {
+	case ".tsv":
+		return "text/tab-separated-values", true
+	case ".csv":
+		return "text/csv", true
 	}
-	listener, err := net.Listen("tcp", string(addr))
-	if err != nil {
-		return Server{}, constants.ErrDataListen.With(err)
-	}
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: headerTimeout}
-	go func() { _ = server.Serve(listener) }()
-	return Server{
-		listener: listener,
-		server:   server,
-		base:     "http://" + listener.Addr().String() + "/",
-	}, nil
-}
-
-// Base is the URL a relative import reference resolves against.
-func (s Server) Base() string { return s.base }
-
-// Addr is the host:port the server actually bound.
-func (s Server) Addr() string { return s.listener.Addr().String() }
-
-// Close stops the server. A scoped run defers it, so the listener does not
-// outlives the command that started it — including on an error exit.
-func (s Server) Close() error {
-	if s.server == nil {
-		return nil
-	}
-	return s.server.Close()
+	return "", false
 }
 
 // Handler serves root read-only over GET: a request for a published extension
@@ -104,7 +55,7 @@ func Handler(root Root) (http.Handler, error) {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		media, ok := mediaTypes[strings.ToLower(path.Ext(r.URL.Path))]
+		media, ok := mediaTypeOf(filePath(r.URL.Path))
 		if !ok {
 			http.NotFound(w, r)
 			return

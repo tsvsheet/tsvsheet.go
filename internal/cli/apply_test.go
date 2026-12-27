@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -182,4 +184,110 @@ func TestRunApply_MalformedSheetRefused(t *testing.T) {
 	err := runApply(streams, sourcePath(sheet), sourcePath(edits), tsvsheet.DefaultLimits(), applyWrite)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrSyntax)
+}
+
+func TestRunApply_BareFilenameSavesInCurrentDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bare.tsvt"), []byte("1\t2\n"), 0o600))
+	t.Chdir(dir)
+	edits := writeEdits(t, "setCell\tB1\t9\n")
+	streams, _, _ := streamsWith("")
+	require.NoError(t, runApply(streams, "bare.tsvt", sourcePath(edits), tsvsheet.DefaultLimits(), applyWrite))
+	saved, err := os.ReadFile(filepath.Join(dir, "bare.tsvt"))
+	require.NoError(t, err)
+	assert.Equal(t, "1\t9\n", string(saved))
+}
+
+func TestCLI_Apply(t *testing.T) {
+	sheet := writeSheet(t, "1\t2\n")
+	edits := writeEdits(t, "setCell\tB1\t9\n")
+	_, err := runCLI(t, cmdApply, sheet, edits)
+	require.NoError(t, err)
+	saved, readErr := os.ReadFile(sheet)
+	require.NoError(t, readErr)
+	assert.Equal(t, "1\t9\n", string(saved))
+}
+
+func TestCLI_ApplyCheckFlag(t *testing.T) {
+	sheet := writeSheet(t, "1\t2\n")
+	edits := writeEdits(t, "setCell\tB1\t9\n")
+	_, err := runCLI(t, cmdApply, "--check", sheet, edits)
+	require.NoError(t, err)
+	saved, readErr := os.ReadFile(sheet)
+	require.NoError(t, readErr)
+	assert.Equal(t, "1\t2\n", string(saved))
+}
+
+// TestCLI_ApplyStdinSheetThroughEndOfFlags pins the documented stdin-sheet
+// invocation end to end: a bare "-" swallows the positionals behind it, so the
+// form the help prints is the "--" form, and it must work.
+func TestCLI_ApplyStdinSheetThroughEndOfFlags(t *testing.T) {
+	edits := writeEdits(t, "setCell\tB1\t9\n")
+	out, err := runPiped(t, "1\t2\n", cmdApply, "--", "-", edits)
+	require.NoError(t, err)
+	assert.Equal(t, "1\t9\n", out)
+}
+
+func TestCLI_ApplyEditsOnStdin(t *testing.T) {
+	sheet := writeSheet(t, "1\t2\n")
+	_, err := runPiped(t, "setCell\tA1\t7\n", cmdApply, sheet)
+	require.NoError(t, err)
+	saved, readErr := os.ReadFile(sheet)
+	require.NoError(t, readErr)
+	assert.Equal(t, "7\t2\n", string(saved))
+}
+
+func TestRunApply_EditsReadFailure(t *testing.T) {
+	t.Parallel()
+
+	sheet := writeSheet(t, "1\t2\n")
+	streams := Streams{In: failReader{}, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
+	err := runApply(streams, sourcePath(sheet), "-", tsvsheet.DefaultLimits(), applyWrite)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, tsvsheet.ErrReadInput)
+}
+
+// TestRunApply_PreservesTheSheetFileMode pins that an edit is an edit, not a
+// permission change: a world-readable sheet stays world-readable.
+func TestRunApply_PreservesTheSheetFileMode(t *testing.T) {
+	sheet := writeSheet(t, "1\t2\n")
+	require.NoError(t, os.Chmod(sheet, 0o644))
+	edits := writeEdits(t, "setCell\tB1\t9\n")
+	streams, _, _ := streamsWith("")
+	require.NoError(t, runApply(streams, sourcePath(sheet), sourcePath(edits), tsvsheet.DefaultLimits(), applyWrite))
+	info, err := os.Stat(sheet)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+}
+
+// TestRunApply_SaveFailureLeavesTheSheetIntact saves into a directory that refuses new
+// files.
+func TestRunApply_SaveFailureLeavesTheSheetIntact(t *testing.T) {
+	t.Parallel()
+
+	sheet := writeSheet(t, "1\t2\n")
+	edits := writeEdits(t, "setCell\tB1\t9\n")
+	require.NoError(t, os.Chmod(filepath.Dir(sheet), 0o500))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(sheet), 0o700) })
+	streams, out, _ := streamsWith("")
+	err := runApply(streams, sourcePath(sheet), sourcePath(edits), tsvsheet.DefaultLimits(), applyWrite)
+	require.ErrorIs(t, err, tsvsheet.ErrWriteFile)
+	assert.Empty(t, out.String(), "no revision of a sheet that is not saved")
+	saved, err := os.ReadFile(sheet)
+	require.NoError(t, err)
+	assert.Equal(t, "1\t2\n", string(saved))
+}
+
+// TestRunApply_ReportsAnOutputFailure proves that a lost result is an error, in each of
+// the three places where apply writes one.
+func TestRunApply_ReportsAnOutputFailure(t *testing.T) {
+	t.Parallel()
+
+	const batch = "setCell\tB1\t9\n"
+	sheet, edits := sourcePath(writeSheet(t, "1\t2\n")), sourcePath(writeEdits(t, batch))
+	limits := tsvsheet.DefaultLimits()
+	broken := Streams{In: strings.NewReader("1\t2\n"), Out: failWriter{}, Err: io.Discard}
+	require.ErrorIs(t, runApply(broken, sheet, edits, limits, applyCheckOnly), tsvsheet.ErrWriteFile)
+	require.ErrorIs(t, runApply(broken, sheet, edits, limits, applyWrite), tsvsheet.ErrWriteFile)
+	assert.ErrorIs(t, runApply(broken, "-", edits, limits, applyWrite), tsvsheet.ErrWriteFile)
 }

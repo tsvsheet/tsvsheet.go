@@ -5,7 +5,11 @@ package main
 
 import (
 	"context"
+	"net"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/cli"
 )
@@ -13,14 +17,19 @@ import (
 // version is the application version, set via ldflags: -X main.version=1.0.0.
 var version = "dev"
 
-// osExit is indirected so tests can observe the process exit code.
-var osExit = os.Exit
-
-func main() { osExit(run(os.Args)) }
-
-// run wires the build version into the CLI and executes it, returning the
-// process exit code. Keeping the logic here (rather than in main) makes the
-// whole entry path testable.
-func run(args []string) int {
-	return cli.Run(context.Background(), cli.Version(version), args)
+// main runs the program until it ends or gets a signal. The first signal stops the
+// command. It also gives the signals their default action back, so that a second signal
+// ends a command that does not stop.
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, cancel)
+	os.Exit(int(cli.Main(ctx, cli.Env{
+		In:       os.Stdin,
+		Out:      os.Stdout,
+		Err:      os.Stderr,
+		Now:      time.Now,
+		Listen:   net.Listen,
+		Terminal: cli.RunTerminal,
+		Version:  version,
+	}, os.Args)))
 }

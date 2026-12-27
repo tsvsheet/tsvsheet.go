@@ -1,12 +1,13 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"io"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tsvsheet/go-tsvsheet"
@@ -28,8 +29,8 @@ func runImportFlags(t *testing.T, args ...string) (tsvsheet.Fetcher, *importer.C
 	cmd := &cli.Command{
 		Name:  "x",
 		Flags: append(importFlags(), dataFlags()...),
-		Action: func(_ context.Context, c *cli.Command) error {
-			base, closeData, err := resolveData(c)
+		Action: func(ctx context.Context, c *cli.Command) error {
+			base, closeData, err := processEnv().resolveData(ctx, c)
 			if err != nil {
 				gotErr = err
 				return nil
@@ -100,56 +101,26 @@ func TestWireRefresh_RegistersCacheClear(t *testing.T) {
 	assert.NotPanics(t, func() { _ = sess.RefreshImports() })
 }
 
-func TestComputeOptions_CarriesFetcher(t *testing.T) {
+// TestLoadEditable_ARefreshFetchesAgain proves that an editor gets new data when the user
+// asks for it, and not before.
+func TestLoadEditable_ARefreshFetchesAgain(t *testing.T) {
 	t.Parallel()
 
-	fetcher := tsvsheet.Fetcher(importer.New(importer.Config{}))
-
-	// Both the stdin branch and the file branch carry the injected Fetcher.
-	stdinOpts := computeOptions("-", false, tsvsheet.DefaultLimits(), fetcher)
-	assert.Equal(t, fetcher, stdinOpts.Fetcher)
-
-	fileOpts := computeOptions(sheetFile(t), false, tsvsheet.DefaultLimits(), fetcher)
-	assert.Equal(t, fetcher, fileOpts.Fetcher)
-}
-
-func TestRenderCommand_AllowImportRequiresHost(t *testing.T) {
-	t.Parallel()
-
-	cmd := renderCommand()
-	err := cmd.Run(context.Background(), []string{cmdRender, "--allow-import", string(sheetFile(t))})
-	require.Error(t, err)
-	assert.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
-}
-
-func TestRenderCommand_AllowImportWithHost(t *testing.T) {
-	t.Parallel()
-
-	cmd := renderCommand()
-	cmd.Writer = &bytes.Buffer{}
-	err := cmd.Run(
-		context.Background(),
-		[]string{cmdRender, "--allow-import", "--import-host", "example.com", string(sheetFile(t))},
-	)
+	var fetches atomic.Int32
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/tab-separated-values")
+		_, _ = fmt.Fprintf(w, "%d\n", fetches.Add(1))
+	}))
+	t.Cleanup(remote.Close)
+	base, err := importer.NewDataBase(importer.BaseURL(remote.URL + "/"))
 	require.NoError(t, err)
-}
+	cache := importer.NewCache(importer.New(importer.Config{Base: base, MaxBytes: importMaxBytes}))
+	cfg := editing(sourcePath(writeTemp(t, "s.tsvt", "=importcell(\"n.tsv\")\n")))
+	cfg.compute.fetcher, cfg.compute.cache = cache, cache
 
-func TestTUICommand_AllowImportRequiresHost(t *testing.T) {
-	t.Parallel()
-
-	cmd := tuiCommand()
-	err := cmd.Run(context.Background(), []string{cmdTUI, "--allow-import", string(sheetFile(t))})
-	require.Error(t, err)
-	assert.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
-}
-
-func TestTUICommand_AllowImportWithHost(t *testing.T) {
-	withRunProgram(t, func(tea.Model, io.Reader, io.Writer) error { return nil })
-
-	cmd := tuiCommand()
-	err := cmd.Run(
-		context.Background(),
-		[]string{cmdTUI, "--allow-import", "--import-host", "example.com", string(sheetFile(t))},
-	)
+	sess, _, err := loadEditable(cfg)
 	require.NoError(t, err)
+	before := fetches.Load()
+	_ = sess.RefreshImports()
+	assert.Greater(t, fetches.Load(), before)
 }

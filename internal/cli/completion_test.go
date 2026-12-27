@@ -38,12 +38,12 @@ func TestCLI_CompletionUnsupported(t *testing.T) {
 // TestCLI_CompletionMissingShell proves omitting the shell argument is the
 // ErrMissingArgument sentinel, whose diagnostic names the supported shells.
 func TestCLI_CompletionMissingShell(t *testing.T) {
-	out, err := runCLI(t, cmdComplete)
+	_, help, err := run(t, "", cmdComplete)
 	require.ErrorIs(t, err, constants.ErrUsage)
 	// The help names the shells, which is what the old error text carried and
 	// what the reader actually needs in order to retry.
-	assert.Contains(t, out, "USAGE:")
-	assert.Contains(t, out, "bash")
+	assert.Contains(t, help, "USAGE:")
+	assert.Contains(t, help, "bash")
 }
 
 // TestCompletionEnabledOnRoot proves the root command enables shell completion
@@ -52,7 +52,7 @@ func TestCLI_CompletionMissingShell(t *testing.T) {
 func TestCompletionEnabledOnRoot(t *testing.T) {
 	t.Parallel()
 
-	cmd := Command("v1")
+	cmd := Command(processEnv())
 	assert.True(t, cmd.EnableShellCompletion)
 	assert.Equal(t, builtinCompletionName, cmd.ShellCompletionCommandName)
 }
@@ -62,28 +62,29 @@ func TestCompletionEnabledOnRoot(t *testing.T) {
 func TestSupportedShellList(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, "bash, zsh, fish", supportedShellList())
+	_, err := runCLI(t, cmdComplete, "csh")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "bash, zsh, fish")
 }
 
-// TestCompletionRenderer_EverySupportedShellResolves pins the coupling the doc
-// names: the renderer comes from urfave's built-in completion command, added
+// TestRunCompletion_EverySupportedShellHasAScript pins the coupling the doc
+// names: the script comes from urfave's built-in completion command, added
 // under builtinCompletionName by EnableShellCompletion. If that wiring were
 // ever dropped, every supported shell would silently resolve to nil and emit
 // nothing — a completion script that is empty rather than absent.
-func TestCompletionRenderer_EverySupportedShellResolves(t *testing.T) {
+func TestRunCompletion_EverySupportedShellHasAScript(t *testing.T) {
 	t.Parallel()
 
 	// The built-in command is attached while the root runs, so the invariant is
 	// exercised through a real invocation rather than a bare construction.
-	for _, shell := range supportedShells {
-		out, err := runCLI(t, cmdComplete, string(shell))
-		require.NoError(t, err, string(shell))
+	for _, shell := range supportedShells() {
+		out, err := runCLI(t, cmdComplete, shell)
+		require.NoError(t, err, shell)
 		assert.NotEmpty(t, out, "a supported shell emits a script, never an empty one")
 	}
 
 	_, err := runCLI(t, cmdComplete, "csh")
 	require.Error(t, err, "an unsupported shell is refused rather than emitting nothing")
-	assert.Nil(t, completionRenderer(Command("test"), "csh"), "and resolves to no renderer")
 }
 
 // TestRunCompletion_NeverSeesAnOmittedShell pins the split of responsibility
@@ -91,9 +92,9 @@ func TestCompletionRenderer_EverySupportedShellResolves(t *testing.T) {
 // the runner only ever handles a shell that was actually named — supported or
 // not.
 func TestRunCompletion_NeverSeesAnOmittedShell(t *testing.T) {
-	out, err := runCLI(t, cmdComplete)
+	_, help, err := run(t, "", cmdComplete)
 	require.ErrorIs(t, err, constants.ErrUsage, "the command stopped it, not the runner")
-	assert.Contains(t, out, "USAGE:")
+	assert.Contains(t, help, "USAGE:")
 
 	// A shell that WAS named still reaches the runner and is judged there.
 	_, err = runCLI(t, cmdComplete, "csh")

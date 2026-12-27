@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 
 	"github.com/tsvsheet/go-tsvsheet"
 	"github.com/urfave/cli/v3"
@@ -89,39 +88,33 @@ func readApplySheet(streams Streams, sheet sourcePath, limits tsvsheet.Limits) (
 // writeApplyResult persists the applied document per the sheet source and
 // mode, printing the resulting revision.
 func writeApplyResult(streams Streams, sheet sourcePath, out tsvsheet.Document, isDryRun applyDryRun) error {
-	revision := string(tsvsheet.Revision(out))
+	revision := tsvsheet.Revision(out)
 	if isDryRun == applyCheckOnly {
-		_, _ = fmt.Fprintln(streams.Out, revision)
-		return nil
+		return writeLine(streams.Out, outputLine(revision))
 	}
 	if sheet.isStdin() {
-		_, _ = streams.Out.Write(out.Text())
-		_, _ = fmt.Fprintln(streams.Err, revision)
-		return nil
+		return writeAppliedSheet(streams, out)
 	}
 	if err := saveSheetFile(sheet, out.Text()); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintln(streams.Out, revision)
-	return nil
+	return writeLine(streams.Out, outputLine(revision))
 }
 
-// saveSheetFile replaces the sheet file through the confined temp+rename saver,
-// to the sheet's own directory — the saver contract, for a one-shot write.
-func saveSheetFile(sheet sourcePath, data []byte) error {
-	rawDir, rawFile := filepath.Split(filepath.Clean(string(sheet)))
-	dir := sheetDir(rawDir)
-	if dir == "" {
-		dir = "."
+// writeAppliedSheet writes the document of a stdin sheet to the output, and then its
+// revision to the diagnostics.
+func writeAppliedSheet(streams Streams, out tsvsheet.Document) error {
+	if _, err := streams.Out.Write(out.Text()); err != nil {
+		return tsvsheet.ErrWriteFile.With(err)
 	}
-	return saveAtomic(dir, sheetName(rawFile), data)
+	return writeLine(streams.Err, outputLine(tsvsheet.Revision(out)))
 }
 
 // flagApplyCheck names the dry-run flag.
 const flagApplyCheck = "check"
 
 // applyCommand builds the `apply` command.
-func applyCommand() *cli.Command {
+func applyCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      cmdApply,
 		Usage:     "Apply an edits document to a spreadsheet.",
@@ -149,10 +142,9 @@ Examples:
 				Usage:   "dry-run: verify the base and fold, print the would-be revision, write nothing",
 			},
 		},
-		Action: func(_ context.Context, c *cli.Command) error {
-			streams := Streams{In: stdin, Out: c.Root().Writer, Err: stderr}
-			args := positional(c.Args().Slice())
-			return runApply(streams, args.at(0), args.at(1), maxCellsLimits(c), applyDryRun(c.Bool(flagApplyCheck)))
-		},
+		Action: atMost(2, func(ctx context.Context, c *cli.Command) error {
+			sheet, edits := sourcePath(c.Args().Get(0)), sourcePath(c.Args().Get(1))
+			return runApply(env.streams(ctx), sheet, edits, maxCellsLimits(c), applyDryRun(c.Bool(flagApplyCheck)))
+		}),
 	}
 }

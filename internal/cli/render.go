@@ -1,52 +1,58 @@
 package cli
 
 import (
-	"fmt"
+	"context"
 	"io"
-	"path/filepath"
-	"time"
 
 	"github.com/tsvsheet/go-tsvsheet"
+	"github.com/tsvsheet/go-tsvsheet/render"
 	"github.com/urfave/cli/v3"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
-	"github.com/tsvsheet/tsvsheet.go/internal/loader"
 )
+
+// The flags of render, with their usage text.
+const (
+	flagFormat  = "format"
+	usageFormat = "Output format for the computed grid: tsv (default), csv, html, or markdown (md)"
+	flagHidden  = "hidden"
+	usageHidden = "What to do with rows and columns the sheet hides: keep (default) or drop"
+	flagCell    = "cell"
+	usageCell   = "Print only this cell's computed value, verbatim (A1 notation), instead of the grid"
+)
+
+// rendering is what render writes: one cell, or the grid in a format.
+type rendering struct {
+	format render.Format
+	hidden hiddenPolicy
+	cell   cellRef
+}
 
 // runRender parses the spreadsheet, computes it (resolving SHEET(...) references
 // when the source is a file), and writes the resulting value grid in the chosen
-// format (TSV by default). Errors go to the caller (and thence stderr); stdout
-// carries only the computed grid, so render composes in unix pipelines.
-func runRender(
-	streams Streams,
-	source sourcePath,
-	outputFormat Format,
-	hidden hiddenPolicy,
-	isUnconfined pathAccess,
-	limits tsvsheet.Limits,
-	fetcher tsvsheet.Fetcher,
-	cell cellRef,
-) error {
+// format. Errors go to the caller (and thence stderr); stdout carries only the
+// computed grid, so render composes in unix pipelines.
+func runRender(streams Streams, source sourcePath, x computation, how rendering) error {
 	reader, release, err := source.open(streams.In)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = release() }()
 
-	doc, err := parseDocument(reader, limits)
+	doc, err := parseDocument(reader, x.limits)
 	if err != nil {
 		return err
 	}
-	grid := doc.Sheet().ComputeWith(computeOptions(source, isUnconfined, limits, fetcher))
-	if cell != "" {
-		return writeCell(streams.Out, grid, cell)
+	grid := doc.Sheet().ComputeWith(x.options(source))
+	if how.cell != "" {
+		return writeCell(streams.Out, grid, how.cell)
 	}
 	view, _ := doc.View()
-	seen, err := project(grid, view, hidden)
+	table, err := tableOf(grid, view, how.hidden)
 	if err != nil {
 		return err
 	}
-	return format(streams.Out, seen, outputFormat)
+	return table.Write(streams.Out, how.format)
 }
 
 // cellRef is an A1 address naming the single cell --cell extracts.
@@ -57,7 +63,7 @@ type cellRef string
 // TestRender_CellPrintsOneValueVerbatim asserts those bytes, terminator
 // included. This is the emitter-sheet escape hatch: a cell whose computed
 // value is a whole SVG, dot graph or JSON document does not survive the TSV
-// grid, where an embedded newline reads back as another row.
+// grid, which refuses a value with a line break.
 // `tsv render --cell B2 chart.tsvt > chart.svg` is the whole pipeline.
 //
 // The trailing newline follows the unix convention and suits every text
@@ -73,42 +79,22 @@ func writeCell(w io.Writer, grid tsvsheet.Grid, cell cellRef) error {
 		// is a usage error, not an empty answer.
 		return constants.ErrOutsideGrid.With(nil, flagCell, string(cell))
 	}
-	_, err = fmt.Fprintln(w, grid[addr.Row][addr.Col])
-	if err != nil {
+	return writeLine(w, outputLine(grid[addr.Row][addr.Col]))
+}
+
+// outputLine is one text that a command writes.
+type outputLine string
+
+// writeLine writes a text and a line break.
+func writeLine(w io.Writer, line outputLine) error {
+	if _, err := io.WriteString(w, string(line)+"\n"); err != nil {
 		return tsvsheet.ErrWriteFile.With(err)
 	}
 	return nil
 }
 
-// computeOptions builds the compute options for a source: a filesystem sheet
-// loader rooted at the file's directory (so SHEET/"file"! resolve sibling
-// sheets), or no loader for stdin (references resolve to #REF!). isUnconfined
-// selects the confined or unconfined loader; limits bounds every allocation.
-func computeOptions(
-	source sourcePath,
-	isUnconfined pathAccess,
-	limits tsvsheet.Limits,
-	fetcher tsvsheet.Fetcher,
-) tsvsheet.ComputeOptions {
-	if source.isStdin() {
-		return tsvsheet.ComputeOptions{At: time.Now(), Limits: limits, Fetcher: fetcher}
-	}
-	path := filepath.Clean(string(source))
-	return tsvsheet.ComputeOptions{
-		At:      time.Now(),
-		Loader:  sheetLoader(loader.Dir(filepath.Dir(path)), isUnconfined, limits),
-		Base:    tsvsheet.Path(filepath.Base(path)),
-		Limits:  limits,
-		Fetcher: fetcher,
-	}
-}
-
 // renderCommand builds the `render` command.
-func renderCommand() *cli.Command {
-	isUnconfined := false
-	outputFormat := string(formatTSV)
-	hidden := string(hiddenKeep)
-	cell := ""
+func renderCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      cmdRender,
 		Usage:     "Compute a spreadsheet and write the values (TSV, CSV, HTML, or Markdown).",
@@ -125,7 +111,9 @@ Declared header rows are marked up where a format can carry them (HTML thead).
 
 --cell REF prints one computed cell verbatim instead of the grid — no tabs,
 no escaping, embedded newlines intact — which is how a sheet that computes a
-whole SVG, dot graph or JSON document hands it to the next program.
+whole SVG, dot graph or JSON document hands it to the next program. A value with
+a TAB or a line break has no form in a TSV grid, so tsv refuses such a grid and
+names the cell; use --cell or another format.
 
 Examples:
   tsv render sheet.tsvt
@@ -134,43 +122,34 @@ Examples:
   tsv render --format csv sheet.tsvt
   tsv render -f markdown sheet.tsvt
   cat sheet.tsvt | tsv render`,
-		Flags: append([]cli.Flag{
+		Flags: computeFlags(
 			&cli.StringFlag{
-				Name:        flagFormat,
-				Aliases:     []string{"f"},
-				Sources:     cli.EnvVars("TSV_FORMAT"),
-				Value:       string(formatTSV),
-				Usage:       usageFormat,
-				Destination: &outputFormat,
-			},
-			&cli.StringFlag{
-				Name:        flagHidden,
-				Sources:     cli.EnvVars("TSV_HIDDEN"),
-				Value:       string(hiddenKeep),
-				Usage:       usageHidden,
-				Destination: &hidden,
+				Name:    flagFormat,
+				Aliases: []string{"f"},
+				Sources: cli.EnvVars("TSV_FORMAT"),
+				Value:   string(render.TSV),
+				Usage:   usageFormat,
 			},
 			&cli.StringFlag{
-				Name:        flagCell,
-				Sources:     cli.EnvVars("TSV_CELL"),
-				Value:       "", // empty is the default: the whole grid, as always
-				Usage:       usageCell,
-				Destination: &cell,
+				Name:    flagHidden,
+				Sources: cli.EnvVars("TSV_HIDDEN"),
+				Value:   string(hiddenKeep),
+				Usage:   usageHidden,
 			},
-			&cli.BoolFlag{
-				Name:        flagAllowAnyPaths,
-				Sources:     cli.EnvVars("TSV_ALLOW_ANY_PATHS"),
-				Usage:       usageAllowAnyPaths,
-				Destination: &isUnconfined,
+			&cli.StringFlag{
+				Name:    flagCell,
+				Sources: cli.EnvVars("TSV_CELL"),
+				Value:   "", // empty is the default: the whole grid, as always
+				Usage:   usageCell,
 			},
-		}, append(importFlags(), dataFlags()...)...),
-		Action: importedAction(
-			func(s Streams, args positional, limits tsvsheet.Limits, fetcher tsvsheet.Fetcher) error {
-				return runRender(
-					s, args.at(0), Format(outputFormat), hiddenPolicy(hidden),
-					pathAccess(isUnconfined), limits, fetcher, cellRef(cell),
-				)
-			},
+			allowAnyPathsFlag(),
 		),
+		Action: env.computing(1, func(ctx context.Context, c *cli.Command, x computation) error {
+			return runRender(env.streams(ctx), sourcePath(c.Args().First()), x, rendering{
+				format: render.Format(c.String(flagFormat)),
+				hidden: hiddenPolicy(c.String(flagHidden)),
+				cell:   cellRef(c.String(flagCell)),
+			})
+		}),
 	}
 }

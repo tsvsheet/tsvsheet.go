@@ -3,8 +3,8 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
+	"strings"
 
 	"github.com/tsvsheet/go-tsvsheet"
 	"github.com/urfave/cli/v3"
@@ -13,12 +13,10 @@ import (
 // explainConfig binds the explain command's source, target cell, output form,
 // and the compute environment a trace resolves against.
 type explainConfig struct {
-	fetcher      tsvsheet.Fetcher
-	source       sourcePath
-	cell         string
-	limits       tsvsheet.Limits
-	isJSON       bool
-	isUnconfined pathAccess
+	source  sourcePath
+	cell    tsvsheet.AddressText
+	compute computation
+	isJSON  jsonOutput
 }
 
 // jsonOutput selects the JSON rendering of a trace.
@@ -27,7 +25,7 @@ type jsonOutput bool
 // runExplain traces how the target cell was computed, writing a human-readable
 // report or JSON to the output stream.
 func runExplain(streams Streams, cfg explainConfig) error {
-	at, err := tsvsheet.ParseAddress(tsvsheet.AddressText(cfg.cell))
+	at, err := tsvsheet.ParseAddress(cfg.cell)
 	if err != nil {
 		return err
 	}
@@ -37,16 +35,15 @@ func runExplain(streams Streams, cfg explainConfig) error {
 	}
 	defer func() { _ = release() }()
 
-	parsed, err := parseSheet(reader, cfg.limits)
+	parsed, err := parseSheet(reader, cfg.compute.limits)
 	if err != nil {
 		return err
 	}
-	trace, err := tsvsheet.ExplainWith(parsed, at,
-		computeOptions(cfg.source, cfg.isUnconfined, cfg.limits, cfg.fetcher))
+	trace, err := tsvsheet.ExplainWith(parsed, at, cfg.compute.options(cfg.source))
 	if err != nil {
 		return err
 	}
-	return writeTrace(streams.Out, trace, jsonOutput(cfg.isJSON))
+	return writeTrace(streams.Out, trace, cfg.isJSON)
 }
 
 // writeTrace renders a trace as JSON or a human-readable report.
@@ -58,37 +55,28 @@ func writeTrace(w io.Writer, trace tsvsheet.Trace, isJSON jsonOutput) error {
 }
 
 // writeTraceText writes the human-readable trace report.
+//
+// The report names where each IMPORT* went. Every import failure is the same #IMPORT! in
+// the grid, so this is the only place where the specific reason is visible. A note says
+// where the cell reads differently than the same text would in a conventional
+// spreadsheet. `check` says so at authoring time; a reader who has not run check still
+// learns here why the cell holds its value.
 func writeTraceText(w io.Writer, trace tsvsheet.Trace) error {
-	_, _ = fmt.Fprintf(w, "%s = %s\n", trace.Cell, trace.Value)
+	lines := make([]string, 0, 2+len(trace.Inputs)+len(trace.Imports)+len(trace.Notes))
+	lines = append(lines, trace.Cell+" = "+trace.Value)
 	if trace.Formula != "" {
-		_, _ = fmt.Fprintf(w, "  formula: %s\n", trace.Formula)
+		lines = append(lines, "  formula: "+trace.Formula)
 	}
 	for _, in := range trace.Inputs {
-		_, _ = fmt.Fprintf(w, "  %s = %s\n", in.Ref, in.Value)
+		lines = append(lines, "  "+in.Ref+" = "+in.Value)
 	}
-	writeTraceImports(w, trace.Imports)
-	writeTraceNotes(w, trace.Notes)
-	return nil
-}
-
-// writeTraceNotes reports where this cell reads differently than the same text
-// would in a conventional spreadsheet. `check` names these at authoring time;
-// naming them here too means a reader who has not run check still learns why
-// the cell holds the value it holds, which is the whole point of announcing a
-// divergence rather than leaving it to be discovered from a surprising total.
-func writeTraceNotes(w io.Writer, notes []string) {
-	for _, note := range notes {
-		_, _ = fmt.Fprintf(w, "  note: %s\n", note)
+	for _, imp := range trace.Imports {
+		lines = append(lines, "  import "+imp.Source+" -> "+importOutcome(imp))
 	}
-}
-
-// writeTraceImports reports where each IMPORT* in the formula went. Every import
-// failure is the same #IMPORT! in the grid, so this is the only place the
-// specific reason is visible.
-func writeTraceImports(w io.Writer, imports []tsvsheet.TraceImport) {
-	for _, imp := range imports {
-		_, _ = fmt.Fprintf(w, "  import %s -> %s\n", imp.Source, importOutcome(imp))
+	for _, note := range trace.Notes {
+		lines = append(lines, "  note: "+note)
 	}
+	return writeLine(w, outputLine(strings.Join(lines, "\n")))
 }
 
 // importOutcome renders one import's result: the URL it reached, or why it
@@ -104,13 +92,14 @@ func importOutcome(imp tsvsheet.TraceImport) string {
 func writeJSON(w io.Writer, v any) error {
 	encoder := json.NewEncoder(w)
 	encoder.SetIndent("", "  ")
-	return encoder.Encode(v)
+	if err := encoder.Encode(v); err != nil {
+		return tsvsheet.ErrWriteFile.With(err)
+	}
+	return nil
 }
 
 // explainCommand builds the `explain` command.
-func explainCommand() *cli.Command {
-	isUnconfined := false
-	cfg := explainConfig{}
+func explainCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      cmdExplain,
 		Usage:     "Trace how one cell was computed.",
@@ -133,40 +122,24 @@ Examples:
   tsv explain D2 sheet.tsvt
   tsv explain D2 --json sheet.tsvt
   tsv explain A1 --data ./data sheet.tsvt`,
-		Flags: append([]cli.Flag{
+		Flags: computeFlags(
 			&cli.BoolFlag{
-				Name:        jsonFlag,
-				Sources:     cli.EnvVars("TSV_EXPLAIN_JSON"),
-				Usage:       "Emit the trace as JSON",
-				Destination: &cfg.isJSON,
+				Name:    jsonFlag,
+				Sources: cli.EnvVars("TSV_EXPLAIN_JSON"),
+				Usage:   "Emit the trace as JSON",
 			},
-			&cli.BoolFlag{
-				Name:        flagAllowAnyPaths,
-				Sources:     cli.EnvVars("TSV_ALLOW_ANY_PATHS"),
-				Usage:       usageAllowAnyPaths,
-				Destination: &isUnconfined,
-			},
-		}, append(importFlags(), dataFlags()...)...),
-		Action: func(_ context.Context, c *cli.Command) error {
-			base, closeData, err := resolveData(c)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = closeData() }()
-			fetcher, _, err := resolveImport(c, base)
-			if err != nil {
-				return err
-			}
-			args := positional(c.Args().Slice())
-			cfg.cell = args.text(0)
-			if cfg.cell == "" {
+			allowAnyPathsFlag(),
+		),
+		Action: env.computing(2, func(ctx context.Context, c *cli.Command, x computation) error {
+			if c.Args().First() == "" {
 				return missingArgument(c)
 			}
-			cfg.source = args.at(1)
-			cfg.isUnconfined = pathAccess(isUnconfined)
-			cfg.limits = maxCellsLimits(c)
-			cfg.fetcher = fetcher
-			return runExplain(Streams{In: stdin, Out: c.Root().Writer, Err: stderr}, cfg)
-		},
+			return runExplain(env.streams(ctx), explainConfig{
+				source:  sourcePath(c.Args().Get(1)),
+				cell:    tsvsheet.AddressText(c.Args().First()),
+				compute: x,
+				isJSON:  jsonOutput(c.Bool(jsonFlag)),
+			})
+		}),
 	}
 }

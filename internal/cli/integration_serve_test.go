@@ -13,12 +13,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/tsvsheet/go-tsvsheet"
 )
 
 // TestIntegration_ServeSheetRoundTripsAnEditToDisk drives the browser-editor
@@ -29,7 +29,7 @@ func TestIntegration_ServeSheetRoundTripsAnEditToDisk(t *testing.T) {
 	t.Parallel()
 
 	path := writeTemp(t, "sheet.tsvt", "1\t=A1*7\n")
-	server, err := loadServer(serveConfig{source: sourcePath(path), limits: tsvsheet.DefaultLimits()})
+	server, err := loadServer(editing(sourcePath(path)))
 	require.NoError(t, err)
 	web := httptest.NewServer(server.Handler())
 	t.Cleanup(web.Close)
@@ -63,72 +63,32 @@ func TestIntegration_ServeSheetRoundTripsAnEditToDisk(t *testing.T) {
 }
 
 // TestIntegration_ServeAPIHonorsBudgetsOverHTTP drives `tsv serve api`
-// through the full CLI (flag parsing, store, handler) with the listener
-// stubbed, then exercises the captured server over live HTTP: an in-budget
-// document reads and conditionally replaces; under a two-cell budget the
-// same six-cell document answers 413 document-too-large, and an over-budget
-// PUT is refused — the wire half of the bounded-store contract.
+// through the full CLI over live HTTP: an in-budget document reads and
+// conditionally replaces; under a two-cell budget the same six-cell document
+// answers 413 document-too-large, and an over-budget PUT is refused — the wire
+// half of the bounded-store contract.
 func TestIntegration_ServeAPIHonorsBudgetsOverHTTP(t *testing.T) {
-	built := withServeStub(t)
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(dir+"/six.tsvt", []byte(sixCells), 0o600))
+	t.Parallel()
 
-	_, err := runCLI(t, "serve", "api", "--root", dir)
-	require.NoError(t, err)
-	require.Len(t, *built, 1)
-	open := httptest.NewServer((*built)[0].Handler)
-	t.Cleanup(open.Close)
+	path := writeTemp(t, "six.tsvt", sixCells)
+	const document = "application/vnd.tsvsheet.doc+tsv"
 
-	doc, err := open.Client().Get(open.URL + "/six.tsvt")
-	require.NoError(t, err)
-	defer func() { _ = doc.Body.Close() }()
-	body, rev := readAllAndRev(t, doc)
-	assert.Equal(t, sixCells, body, "the stored document serves verbatim")
-	require.NotEmpty(t, rev)
+	open := started(t, cmdServe, cmdServeAPI, "--root", filepath.Dir(path))
+	stored := open.get(t, "/six.tsvt")
+	assert.Equal(t, sixCells, stored.body, "the stored document serves verbatim")
+	replace := http.Header{"If-Match": {stored.header.Get("ETag")}, "Content-Type": {document}}
+	replaced := open.ask(t, http.MethodPut, "/six.tsvt", "9\t8\n", "", replace)
+	require.Equal(t, http.StatusOK, replaced.status, "a correctly-conditioned replace lands")
+	require.NoError(t, open.stop())
 
-	replace, err := http.NewRequestWithContext(context.Background(), http.MethodPut, open.URL+"/six.tsvt",
-		strings.NewReader("9\t8\n"))
-	require.NoError(t, err)
-	replace.Header.Set("If-Match", `"`+rev+`"`)
-	replace.Header.Set("Content-Type", "application/vnd.tsvsheet.doc+tsv")
-	putResp, err := open.Client().Do(replace)
-	require.NoError(t, err)
-	_ = putResp.Body.Close()
-	require.Equal(t, http.StatusOK, putResp.StatusCode, "a correctly-conditioned replace lands")
-
-	_, err = runCLI(t, "serve", "api", "--root", dir, "--max-cells", "2")
-	require.NoError(t, err)
-	require.Len(t, *built, 2)
-	tight := httptest.NewServer((*built)[1].Handler)
-	t.Cleanup(tight.Close)
-
-	require.NoError(t, os.WriteFile(dir+"/six.tsvt", []byte(sixCells), 0o600))
-	refused, err := tight.Client().Get(tight.URL + "/six.tsvt")
-	require.NoError(t, err)
-	defer func() { _ = refused.Body.Close() }()
-	refusedBody, _ := readAllAndRev(t, refused)
-	assert.Equal(t, http.StatusRequestEntityTooLarge, refused.StatusCode,
-		"an over-budget stored document answers 413")
-	assert.Contains(t, refusedBody, "document-too-large", "the problem names its type")
-
-	create, err := http.NewRequestWithContext(context.Background(), http.MethodPut, tight.URL+"/new.tsvt",
-		strings.NewReader(sixCells))
-	require.NoError(t, err)
-	create.Header.Set("If-None-Match", "*")
-	create.Header.Set("Content-Type", "application/vnd.tsvsheet.doc+tsv")
-	refusedPut, err := tight.Client().Do(create)
-	require.NoError(t, err)
-	_ = refusedPut.Body.Close()
-	assert.Equal(t, http.StatusRequestEntityTooLarge, refusedPut.StatusCode,
+	require.NoError(t, os.WriteFile(path, []byte(sixCells), 0o600))
+	tight := started(t, overBudgetArgs(cmdServe, cmdServeAPI, "--root", filepath.Dir(path))...)
+	refused := tight.get(t, "/six.tsvt")
+	assert.Equal(t, http.StatusRequestEntityTooLarge, refused.status, "an over-budget stored document answers 413")
+	assert.Contains(t, refused.body, "document-too-large", "the problem names its type")
+	create := http.Header{"If-None-Match": {"*"}, "Content-Type": {document}}
+	created := tight.ask(t, http.MethodPut, "/new.tsvt", sixCells, "", create)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, created.status,
 		"a body the server could never load back is refused")
-}
-
-// readAllAndRev drains a response (the caller owns closing it), returning
-// its body and ETag revision.
-func readAllAndRev(t *testing.T, resp *http.Response) (string, string) {
-	t.Helper()
-	var buf bytes.Buffer
-	_, err := buf.ReadFrom(resp.Body)
-	require.NoError(t, err)
-	return buf.String(), strings.Trim(resp.Header.Get("ETag"), `"`)
+	require.NoError(t, tight.stop())
 }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tsvsheet/go-tsvsheet"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/session"
 )
@@ -63,4 +64,18 @@ func TestGutterStyle_MarksTheOneThingATerminalCannotShowByPosition(t *testing.T)
 
 	assert.NotEqual(t, m.gutterStyle(1).Render("2"), m.gutterStyle(0).Render("1"),
 		"a frozen row's number is styled differently from an ordinary one")
+}
+
+// TestIsErrorValue_KnowsEachErrorOfTheEngine proves that each error value is drawn as an
+// error, and that a text that only starts like one is not.
+func TestIsErrorValue_KnowsEachErrorOfTheEngine(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []tsvsheet.ErrorValue{
+		tsvsheet.ErrRef, tsvsheet.ErrValue, tsvsheet.ErrName, tsvsheet.ErrDiv, tsvsheet.ErrCirc, tsvsheet.ErrNA,
+		tsvsheet.ErrNum, tsvsheet.ErrNull, tsvsheet.ErrSpill, tsvsheet.ErrImport, tsvsheet.ErrLimit,
+	} {
+		assert.True(t, isErrorValue(displayText(value)), string(value))
+	}
+	assert.False(t, isErrorValue("#1"))
 }

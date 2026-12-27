@@ -14,10 +14,10 @@ func TestSentinels(t *testing.T) {
 	t.Parallel()
 	want := assert.New(t)
 
-	want.Equal("unsupported construct", ErrUnsupported.Error())
-	want.Equal("invalid name", ErrInvalidName.Error())
+	want.Equal("failed to listen", ErrListen.Error())
+	want.Equal("too many arguments", ErrTooManyArguments.Error())
 
 	wrapped := fmt.Errorf("%w: %s", ErrOpenFile, "config.json")
 	want.ErrorIs(wrapped, ErrOpenFile)
-	want.NotErrorIs(wrapped, ErrUnsupported)
+	want.NotErrorIs(wrapped, ErrListen)
 }

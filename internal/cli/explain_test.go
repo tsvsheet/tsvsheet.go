@@ -16,7 +16,7 @@ func TestRunExplain_Text(t *testing.T) {
 	t.Parallel()
 
 	streams, out, _ := streamsWith(sampleSheet)
-	err := runExplain(streams, explainConfig{source: "-", cell: "C1"})
+	err := runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "C1"})
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "C1 = 5")
 	assert.Contains(t, out.String(), "formula: A1 + B1")
@@ -26,7 +26,7 @@ func TestRunExplain_JSON(t *testing.T) {
 	t.Parallel()
 
 	streams, out, _ := streamsWith(sampleSheet)
-	err := runExplain(streams, explainConfig{source: "-", cell: "C1", isJSON: true})
+	err := runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "C1", isJSON: true})
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), `"cell": "C1"`)
 	assert.Contains(t, out.String(), `"formula": "A1 + B1"`)
@@ -36,7 +36,7 @@ func TestRunExplain_LiteralCellNoFormula(t *testing.T) {
 	t.Parallel()
 
 	streams, out, _ := streamsWith(sampleSheet)
-	err := runExplain(streams, explainConfig{source: "-", cell: "A1", isJSON: true})
+	err := runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "A1", isJSON: true})
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), `"value": "2"`)
 }
@@ -45,7 +45,7 @@ func TestRunExplain_BadCell(t *testing.T) {
 	t.Parallel()
 
 	streams, _, _ := streamsWith(sampleSheet)
-	err := runExplain(streams, explainConfig{source: "-", cell: "bogus"})
+	err := runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "bogus"})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
 }
@@ -54,7 +54,7 @@ func TestRunExplain_SyntaxError(t *testing.T) {
 	t.Parallel()
 
 	streams, _, _ := streamsWith("1\t=sum(\n")
-	err := runExplain(streams, explainConfig{source: "-", cell: "A1"})
+	err := runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "A1"})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrSyntax)
 }
@@ -63,7 +63,7 @@ func TestRunExplain_OutOfGrid(t *testing.T) {
 	t.Parallel()
 
 	streams, _, _ := streamsWith(sampleSheet)
-	err := runExplain(streams, explainConfig{source: "-", cell: "Z99"})
+	err := runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "Z99"})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrNotFound)
 }
@@ -72,15 +72,19 @@ func TestRunExplain_WriteError(t *testing.T) {
 	t.Parallel()
 
 	streams := Streams{In: strings.NewReader(sampleSheet), Out: failWriter{}, Err: &bytes.Buffer{}}
-	err := runExplain(streams, explainConfig{source: "-", cell: "A1", isJSON: true})
-	require.Error(t, err)
+	err := runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "A1", isJSON: true})
+	require.ErrorIs(t, err, tsvsheet.ErrWriteFile)
+
+	streams.In = strings.NewReader(sampleSheet)
+	err = runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "A1"})
+	require.ErrorIs(t, err, tsvsheet.ErrWriteFile, "the text report too")
 }
 
 func TestRunExplain_FileMissing(t *testing.T) {
 	t.Parallel()
 
 	streams, _, _ := streamsWith("")
-	err := runExplain(streams, explainConfig{source: "/no/such.tsvt", cell: "A1"})
+	err := runExplain(streams, explainConfig{compute: plain(), source: "/no/such.tsvt", cell: "A1"})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, constants.ErrOpenFile)
 }
@@ -96,7 +100,7 @@ func TestRunExplain_ReadError(t *testing.T) {
 	t.Parallel()
 
 	streams := Streams{In: failReader{}, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
-	err := runExplain(streams, explainConfig{source: "-", cell: "A1"})
+	err := runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "A1"})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrReadInput)
 }
@@ -104,11 +108,11 @@ func TestRunExplain_ReadError(t *testing.T) {
 func TestExplain_ReportsWhereAnImportWent(t *testing.T) {
 	t.Parallel()
 
-	sheet := writeTemp(t, "imp.tsvt", "=importcell(\"balances.tsv\")\n")
+	sheet := writeTemp(t, "imp.tsvt", "=importcell(\"one.tsv\")\n")
 	out, err := runCLI(t, "explain", "A1", "--data", dataDir(t), sheet)
 	require.NoError(t, err)
-	assert.Contains(t, out, "import balances.tsv -> http://127.0.0.1:")
-	assert.Contains(t, out, "/balances.tsv")
+	assert.Contains(t, out, "import one.tsv -> http://127.0.0.1:")
+	assert.Contains(t, out, "/one.tsv")
 }
 
 func TestExplain_ReportsWhyAnImportFailed(t *testing.T) {
@@ -190,7 +194,7 @@ func TestRunExplain_NamedInputs(t *testing.T) {
 	t.Parallel()
 
 	streams, out, _ := streamsWith("Rate\t=0.08 |@ named(Rate)\nTax\t=@Rate * 100\n")
-	err := runExplain(streams, explainConfig{source: "-", cell: "B2"})
+	err := runExplain(streams, explainConfig{compute: plain(), source: "-", cell: "B2"})
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "B2 = 8")
 	assert.Contains(t, out.String(), "@Rate = 0.08")

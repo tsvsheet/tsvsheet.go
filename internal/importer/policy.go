@@ -64,17 +64,15 @@ func schemeAllowed(scheme urlScheme, host Host) bool {
 	case "https":
 		return true
 	case "http":
-		return IsLoopback(host)
+		return isLoopback(host)
 	default:
 		return false
 	}
 }
 
-// IsLoopback reports whether host targets the local machine: the name
+// isLoopback reports whether host targets the local machine: the name
 // "localhost" (case-insensitive) or any loopback IP literal (127.0.0.0/8, ::1).
-// It is the shared classifier the importer's scheme policy and serve's
-// import-exposure guard both consult.
-func IsLoopback(host Host) bool {
+func isLoopback(host Host) bool {
 	if strings.EqualFold(string(host), "localhost") {
 		return true
 	}

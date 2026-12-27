@@ -10,18 +10,9 @@ import (
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 )
 
-// byteSize is a file length in bytes, as stat reports it.
-type byteSize int64
-
-// statSource reports the open file's size and modification time. It is a
-// package variable so tests can force the stat failure branch — the
-// sanctioned stdlib-fault seam.
-var statSource = func(f *os.File) (byteSize, time.Time, error) {
-	info, err := f.Stat()
-	if err != nil {
-		return 0, time.Time{}, err
-	}
-	return byteSize(info.Size()), info.ModTime(), nil
+// statter is an open file that reports its size and its modification time.
+type statter interface {
+	Stat() (os.FileInfo, error)
 }
 
 // sourceDrift builds the pager's per-window guard: it re-stats the HELD
@@ -35,22 +26,20 @@ var statSource = func(f *os.File) (byteSize, time.Time, error) {
 // opened snapshot, the same consistency the pre-016 editor's read-once load
 // gave; TestDriftGuard_RenameReplaceKeepsTheSnapshot states that half, and
 // TestDriftGuard_RefusesTruncateAndRewrite the refusing half.
-func sourceDrift(f *os.File, size byteSize, mtime time.Time) func() error {
+func sourceDrift(f statter, opened os.FileInfo) func() error {
 	return func() error {
-		nowSize, nowMtime, err := statSource(f)
+		now, err := f.Stat()
 		if err != nil {
 			return constants.ErrSourceChanged.With(err)
 		}
-		if nowSize != size {
-			return constants.ErrSourceChanged.With(nil, "size", nowSize, "was", size)
+		if now.Size() != opened.Size() {
+			return constants.ErrSourceChanged.With(nil, "size", now.Size(), "was", opened.Size())
 		}
-		if !nowMtime.Equal(mtime) {
+		if !now.ModTime().Equal(opened.ModTime()) {
 			return constants.ErrSourceChanged.With(
 				nil,
-				"modified",
-				nowMtime.Format(time.RFC3339Nano),
-				"was",
-				mtime.Format(time.RFC3339Nano),
+				"modified", now.ModTime().Format(time.RFC3339Nano),
+				"was", opened.ModTime().Format(time.RFC3339Nano),
 			)
 		}
 		return nil

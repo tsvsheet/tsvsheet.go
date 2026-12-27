@@ -24,7 +24,8 @@ func pagerOver(t *testing.T, src string) tui.Pager {
 	limits := tsvsheet.DefaultLimits()
 	limits.ResidentCells = 1
 	_, windowed, err := tsvsheet.OpenSheet(
-		tsvsheet.ByteSource{ReadAt: bytes.NewReader([]byte(src)), Size: int64(len(src))}, limits)
+		tsvsheet.ByteSource{ReadAt: bytes.NewReader([]byte(src)), Size: int64(len(src))}, limits,
+	)
 	require.NoError(t, err)
 	require.NotNil(t, windowed)
 	return tui.NewPager(windowed, tsvsheet.ComputeOptions{At: time.Now(), Limits: tsvsheet.DefaultLimits()}, nil)
@@ -205,7 +206,8 @@ func TestPagerRefusesWhenTheDriftGuardTrips(t *testing.T) {
 	limits.ResidentCells = 1
 	src := "a\nb\nc\n"
 	_, windowed, err := tsvsheet.OpenSheet(
-		tsvsheet.ByteSource{ReadAt: bytes.NewReader([]byte(src)), Size: int64(len(src))}, limits)
+		tsvsheet.ByteSource{ReadAt: bytes.NewReader([]byte(src)), Size: int64(len(src))}, limits,
+	)
 	require.NoError(t, err)
 	require.NotNil(t, windowed)
 

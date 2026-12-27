@@ -1,84 +1,94 @@
 package cli
 
 import (
+	"crypto/rand"
 	"os"
-	"strconv"
-	"sync/atomic"
+	"path/filepath"
 
 	"github.com/tsvsheet/go-tsvsheet"
+
+	"github.com/tsvsheet/tsvsheet.go/internal/session"
 )
 
-// sheetDir is the directory a sheet lives in — the confinement root a save
-// writes through, so nothing outside it can be reached.
-type sheetDir string
+// saver builds the persist function that a long-running frontend holds: it writes the
+// session's current source back to the spreadsheet file. The plain func() error is
+// assignable to both serve.Saver and tui.Saver.
+func saver(sess *session.Session, source sourcePath) func() error {
+	return func() error { return saveSheetFile(source, sess.Source()) }
+}
 
-// sheetName is a sheet's base name within its sheetDir.
-type sheetName string
-
-// saveAtomic writes data as file inside dir, via a temporary file in that same
-// directory and a rename. Same-directory is required: a rename is only atomic
-// within one filesystem.
-func saveAtomic(dir sheetDir, file sheetName, data []byte) error {
-	root, err := os.OpenRoot(string(dir))
+// saveSheetFile replaces the sheet file with data.
+//
+// Contract:
+//   - F1: the write is confined to the directory of the sheet. A sheet path that is a
+//     symlink out of that directory does not overwrite the file that it points at.
+//   - F2: a failure leaves the previous sheet as it was, and no staging file.
+//   - F3: the sheet keeps its mode. A new sheet is private.
+//
+// The bytes land in a staging file that is then renamed over the sheet. A plain
+// os.WriteFile truncates first, so a process that dies in the write destroys the sheet.
+func saveSheetFile(source sourcePath, data []byte) error {
+	dir, file := filepath.Split(filepath.Clean(string(source)))
+	root, err := os.OpenRoot(filepath.Clean(dir))
 	if err != nil {
-		return tsvsheet.ErrWriteFile.With(err, string(dir))
+		return tsvsheet.ErrWriteFile.With(err, dir)
 	}
 	defer func() { _ = root.Close() }()
-	tmp := stagingName(file)
-	if err := writeFileIn(root, tmp, data, modeOf(root, file)); err != nil {
-		return tsvsheet.ErrWriteFile.With(err, tmp)
+	return replaceFile(root, sheetName(file), data, rand.Text)
+}
+
+// sheetName is a sheet's base name within its directory.
+type sheetName string
+
+// directory is the part of *os.Root that a save uses.
+type directory interface {
+	Stat(name string) (os.FileInfo, error)
+	WriteFile(name string, data []byte, perm os.FileMode) error
+	Chmod(name string, mode os.FileMode) error
+	Rename(from, to string) error
+	Remove(name string) error
+}
+
+// replaceFile writes data to a staging file in dir, and renames it to file. The staging
+// file is in the same directory, because a rename works within one filesystem. Its name
+// ends with a new suffix.
+func replaceFile(dir directory, file sheetName, data []byte, suffix func() string) error {
+	staging := stagingName(file, sheetName(suffix()))
+	if err := stage(dir, staging, data, modeOf(dir, file)); err != nil {
+		_ = dir.Remove(string(staging))
+		return tsvsheet.ErrWriteFile.With(err, string(file))
 	}
-	if err := renameIn(root, tmp, string(file)); err != nil {
-		_ = root.Remove(tmp)
+	if err := dir.Rename(string(staging), string(file)); err != nil {
+		_ = dir.Remove(string(staging))
 		return tsvsheet.ErrWriteFile.With(err, string(file))
 	}
 	return nil
 }
 
-// stagingName is the per-save staging file a rename promotes. It carries the
-// process id and a counter because a fixed name is shared state: two saves of
-// one sheet running at once would write the same staging file and rename it
-// twice, so one process could publish the other's bytes — and the loser's
-// rename fails after the winner already consumed the file, reporting a failure
-// for a sheet that did change.
-func stagingName(file sheetName) string {
-	return string(file) + tempSuffix + "." + strconv.Itoa(os.Getpid()) + "." + strconv.FormatUint(nextStagingID(), 36)
+// stage writes the staging file with a mode. The system takes the bits of the umask from
+// the mode of a new file, so stage sets the mode again.
+func stage(dir directory, staging sheetName, data []byte, mode os.FileMode) error {
+	if err := dir.WriteFile(string(staging), data, mode); err != nil {
+		return err
+	}
+	return dir.Chmod(string(staging), mode)
 }
 
-// stagingCounter distinguishes concurrent saves within one process.
-var stagingCounter atomic.Uint64
-
-// nextStagingID hands out a process-unique staging discriminator.
-func nextStagingID() uint64 { return stagingCounter.Add(1) }
+// stagingName returns a new name for each save. With a fixed name, two saves of one sheet
+// at the same time would write the same staging file, and one could publish the bytes of
+// the other.
+func stagingName(file, suffix sheetName) sheetName { return file + ".tsv-save." + suffix }
 
 // modeOf is the mode a save writes: the sheet's current mode when it exists,
 // so an ordinary 0644 sheet is not silently tightened to 0600 by an edit, and
 // the private default for a sheet being created.
-func modeOf(root *os.Root, file sheetName) os.FileMode {
-	info, err := root.Stat(string(file))
+func modeOf(dir directory, file sheetName) os.FileMode {
+	info, err := dir.Stat(string(file))
 	if err != nil {
 		return filePerm
 	}
 	return info.Mode().Perm()
 }
-
-// tempSuffix prefixes the staging file a save renames from.
-const tempSuffix = ".tsv-save"
-
-// The two filesystem operations a save performs, as package vars so a test can
-// force each failure — Go offers no way to make a real write or rename fail at a
-// direct call site. Each branch carries a contract the tests assert:
-// TestSaveAtomic_WriteFailureLeavesTheSheetIntact and
-// TestSaveAtomic_RenameFailureLeavesTheSheetIntactAndRemovesTheStagingFile check
-// that whichever step fails, the previous sheet is still on disk and no staging
-// file survives. These stubs are process-global, so tests that swap them restore
-// them and run serially.
-var (
-	writeFileIn = func(root *os.Root, name string, data []byte, perm os.FileMode) error {
-		return root.WriteFile(name, data, perm)
-	}
-	renameIn = func(root *os.Root, from, to string) error { return root.Rename(from, to) }
-)
 
 // filePerm is the mode for a saved spreadsheet file.
 const filePerm = 0o600

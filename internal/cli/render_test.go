@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tsvsheet/go-tsvsheet"
+	"github.com/tsvsheet/go-tsvsheet/render"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 )
@@ -18,7 +19,7 @@ func TestRunRender_ComputesFromStdin(t *testing.T) {
 	t.Parallel()
 
 	streams, out, _ := streamsWith(sampleSheet)
-	require.NoError(t, runRender(streams, "-", formatTSV, hiddenKeep, false, tsvsheet.DefaultLimits(), nil, ""))
+	require.NoError(t, runRender(streams, "-", plain(), rendering{format: render.TSV, hidden: hiddenKeep}))
 	assert.Equal(t, "2\t3\t5\n4\t5\t9\n", out.String())
 }
 
@@ -29,7 +30,7 @@ func TestRunRender_ReadsFile(t *testing.T) {
 	streams, out, _ := streamsWith("")
 	require.NoError(
 		t,
-		runRender(streams, sourcePath(path), formatTSV, hiddenKeep, false, tsvsheet.DefaultLimits(), nil, ""),
+		runRender(streams, sourcePath(path), plain(), rendering{format: render.TSV, hidden: hiddenKeep}),
 	)
 	assert.Contains(t, out.String(), "\t5\n")
 }
@@ -38,7 +39,7 @@ func TestRunRender_FileMissing(t *testing.T) {
 	t.Parallel()
 
 	streams, _, _ := streamsWith("")
-	err := runRender(streams, "/no/such.tsvt", formatTSV, hiddenKeep, false, tsvsheet.DefaultLimits(), nil, "")
+	err := runRender(streams, "/no/such.tsvt", plain(), rendering{format: render.TSV, hidden: hiddenKeep})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, constants.ErrOpenFile)
 }
@@ -47,7 +48,7 @@ func TestRunRender_SyntaxError(t *testing.T) {
 	t.Parallel()
 
 	streams, _, _ := streamsWith("1\t=sum(\n")
-	err := runRender(streams, "-", formatTSV, hiddenKeep, false, tsvsheet.DefaultLimits(), nil, "")
+	err := runRender(streams, "-", plain(), rendering{format: render.TSV, hidden: hiddenKeep})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrSyntax)
 }
@@ -56,7 +57,7 @@ func TestRunRender_WriteError(t *testing.T) {
 	t.Parallel()
 
 	streams := Streams{In: strings.NewReader(sampleSheet), Out: failWriter{}, Err: &bytes.Buffer{}}
-	err := runRender(streams, "-", formatTSV, hiddenKeep, false, tsvsheet.DefaultLimits(), nil, "")
+	err := runRender(streams, "-", plain(), rendering{format: render.TSV, hidden: hiddenKeep})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrWriteFile)
 }
@@ -104,7 +105,7 @@ func TestCLI_RenderFormatUnknown(t *testing.T) {
 	path := writeTemp(t, "s.tsvt", sampleSheet)
 	_, err := runCLI(t, "render", "--format", "bogus", path)
 	require.Error(t, err)
-	assert.ErrorIs(t, err, constants.ErrUnknownFormat)
+	assert.ErrorIs(t, err, render.ErrUnknownFormat)
 }
 
 func TestCLI_DefaultCommandRenders(t *testing.T) {
@@ -117,8 +118,7 @@ func TestCLI_DefaultCommandRenders(t *testing.T) {
 }
 
 func TestCLI_RenderStdin(t *testing.T) {
-	withStdin(t, sampleSheet)
-	out, err := runCLI(t, "render") // omitted sheet → stdin
+	out, err := runPiped(t, sampleSheet, "render") // omitted sheet → stdin
 	require.NoError(t, err)
 	assert.Contains(t, out, "\t9\n")
 }
@@ -127,7 +127,7 @@ func TestRunRender_ReadError(t *testing.T) {
 	t.Parallel()
 
 	streams := Streams{In: failReader{}, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
-	err := runRender(streams, "-", formatTSV, hiddenKeep, false, tsvsheet.DefaultLimits(), nil, "")
+	err := runRender(streams, "-", plain(), rendering{format: render.TSV, hidden: hiddenKeep})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrReadInput)
 }
@@ -203,13 +203,13 @@ func TestRender_ScopedServerIsClosedOnAnErrorExit(t *testing.T) {
 
 	sheet := writeTemp(t, "err.tsvt", "=importsheet(\"balances.tsv\")\n")
 	_, err := runCLI(t, "render", "--data", dataDir(t), "--format", "bogus", sheet)
-	require.ErrorIs(t, err, constants.ErrUnknownFormat, "the command failed after the server was up")
+	require.ErrorIs(t, err, render.ErrUnknownFormat, "the command failed after the server was up")
 }
 
 // TestRender_CellPrintsOneValueVerbatim pins the emitter-sheet escape hatch:
 // --cell prints exactly the computed text of one cell — embedded newlines
-// intact, no tabs, no escaping — where the grid path would silently turn that
-// same value into extra rows. This is the difference between a sheet that
+// intact, no tabs, no escaping — where a TSV grid has no form for that value
+// and refuses it. This is the difference between a sheet that
 // computes an SVG and a sheet that can hand one to the next program.
 func TestRender_CellPrintsOneValueVerbatim(t *testing.T) {
 	t.Parallel()
@@ -218,15 +218,22 @@ func TestRender_CellPrintsOneValueVerbatim(t *testing.T) {
 	path := writeTemp(t, "emit.tsvt", "x\t=concat(\"<svg>\", char(10), \"</svg>\")\n")
 
 	out := &bytes.Buffer{}
-	require.NoError(t, runRender(Streams{Out: out}, sourcePath(path), formatTSV, hiddenKeep,
-		false, tsvsheet.DefaultLimits(), nil, "B1"))
+	require.NoError(
+		t,
+		runRender(
+			Streams{Out: out},
+			sourcePath(path),
+			plain(),
+			rendering{format: render.TSV, hidden: hiddenKeep, cell: "B1"},
+		),
+	)
 	assert.Equal(t, "<svg>\n</svg>\n", out.String(), "the cell's own bytes, plus exactly one terminator")
 
 	grid := &bytes.Buffer{}
-	require.NoError(t, runRender(Streams{Out: grid}, sourcePath(path), formatTSV, hiddenKeep,
-		false, tsvsheet.DefaultLimits(), nil, ""))
-	assert.Equal(t, "x\t<svg>\n</svg>\n", grid.String(),
-		"without --cell the same value is tab-joined and its newline breaks the row — the reason --cell exists")
+	err := runRender(Streams{Out: grid}, sourcePath(path), plain(), rendering{format: render.TSV, hidden: hiddenKeep})
+	require.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
+	assert.Contains(t, err.Error(), "B1", "the refusal names the cell")
+	assert.Empty(t, grid.String(), "a grid with a false second row is not written")
 }
 
 // TestRender_CellRefusesBadReferences pins the two ways a caller can name a
@@ -240,16 +247,24 @@ func TestRender_CellRefusesBadReferences(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			out := &bytes.Buffer{}
-			err := runRender(Streams{Out: out}, sourcePath(path), formatTSV, hiddenKeep,
-				false, tsvsheet.DefaultLimits(), nil, ref)
+			err := runRender(
+				Streams{Out: out},
+				sourcePath(path),
+				plain(),
+				rendering{format: render.TSV, hidden: hiddenKeep, cell: ref},
+			)
 			require.Error(t, err)
 			assert.Empty(t, out.String(), "a refused reference writes nothing at all")
 		})
 	}
 
 	out := &bytes.Buffer{}
-	err := runRender(Streams{Out: out}, sourcePath(path), formatTSV, hiddenKeep,
-		false, tsvsheet.DefaultLimits(), nil, "Z99")
+	err := runRender(
+		Streams{Out: out},
+		sourcePath(path),
+		plain(),
+		rendering{format: render.TSV, hidden: hiddenKeep, cell: "Z99"},
+	)
 	assert.ErrorIs(t, err, constants.ErrOutsideGrid)
 }
 
@@ -261,8 +276,15 @@ func TestRender_CellIgnoresHiddenAndFormat(t *testing.T) {
 
 	path := writeTemp(t, "hidden.tsvt", "#.hide\trows(range(1:1))\nsecret\tb\n")
 	out := &bytes.Buffer{}
-	require.NoError(t, runRender(Streams{Out: out}, sourcePath(path), formatCSV, hiddenDrop,
-		false, tsvsheet.DefaultLimits(), nil, "A1"))
+	require.NoError(
+		t,
+		runRender(
+			Streams{Out: out},
+			sourcePath(path),
+			plain(),
+			rendering{format: render.CSV, hidden: hiddenDrop, cell: "A1"},
+		),
+	)
 	assert.Equal(t, "secret\n", out.String(), "the named cell answers even where the viewport hides it")
 }
 
@@ -273,7 +295,52 @@ func TestRender_CellReportsAWriteFailure(t *testing.T) {
 	t.Parallel()
 
 	path := writeTemp(t, "one.tsvt", "value\n")
-	err := runRender(Streams{Out: failWriter{}}, sourcePath(path), formatTSV, hiddenKeep,
-		false, tsvsheet.DefaultLimits(), nil, "A1")
+	err := runRender(
+		Streams{Out: failWriter{}},
+		sourcePath(path),
+		plain(),
+		rendering{format: render.TSV, hidden: hiddenKeep, cell: "A1"},
+	)
 	assert.ErrorIs(t, err, tsvsheet.ErrWriteFile)
+}
+
+// TestRunRenderHonoursHidden proves the flag reaches the output: the same sheet
+// renders with its hidden column by default and without it on request.
+func TestRunRenderHonoursHidden(t *testing.T) {
+	t.Parallel()
+
+	const src = "#.header\trows(count(1))\n#.hide\tcols(range(C:C))\nname\tqty\tnote\nwidget\t3\tscratch\n"
+
+	kept, out, _ := streamsWith(src)
+	require.NoError(t, runRender(kept, "-", plain(), rendering{format: render.TSV, hidden: hiddenKeep}))
+	assert.Equal(t, "name\tqty\tnote\nwidget\t3\tscratch\n", out.String())
+
+	dropped, projected, _ := streamsWith(src)
+	require.NoError(t, runRender(dropped, "-", plain(), rendering{format: render.TSV, hidden: hiddenDrop}))
+	assert.Equal(t, "name\tqty\nwidget\t3\n", projected.String())
+}
+
+// TestRunRenderRejectsAnUnknownHiddenPolicy proves a mistyped flag fails loudly
+// rather than silently falling back to keeping or dropping.
+func TestRunRenderRejectsAnUnknownHiddenPolicy(t *testing.T) {
+	t.Parallel()
+
+	streams, _, _ := streamsWith("a\tb\n")
+	err := runRender(streams, "-", plain(), rendering{format: render.TSV, hidden: "maybe"})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, constants.ErrUnknownHiddenPolicy)
+}
+
+// TestRender_MarkupInACellStaysText proves that a value cannot add markup to the document
+// that holds the table.
+func TestRender_MarkupInACellStaysText(t *testing.T) {
+	t.Parallel()
+
+	const sheet = "<b>*x*</b>\n"
+	markdown, err := runPiped(t, sheet, cmdRender, "-f", "md")
+	require.NoError(t, err)
+	assert.Contains(t, markdown, `\<b\>\*x\*`)
+	page, err := runPiped(t, sheet, cmdRender, "-f", "html")
+	require.NoError(t, err)
+	assert.Contains(t, page, "&lt;b&gt;*x*&lt;/b&gt;")
 }

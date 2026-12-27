@@ -2,11 +2,14 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
 	golog "github.com/gomatic/go-log"
 	"github.com/tsvsheet/go-tsvsheet"
 	"github.com/urfave/cli/v3"
+
+	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 )
 
 const (
@@ -24,11 +27,14 @@ Non-interactive commands write to stdout, so they compose in unix pipelines:
   cat sheet.tsvt | tsv check`
 )
 
-// exit codes.
+// ExitCode is the exit code of the program.
+type ExitCode int
+
+// The exit codes of M1.
 const (
-	exitOK          = 0
-	exitError       = 1
-	exitSyntaxError = 2
+	exitOK          ExitCode = 0
+	exitError       ExitCode = 1
+	exitSyntaxError ExitCode = 2
 )
 
 // command names.
@@ -67,58 +73,79 @@ const argSheetsOptional = "[sheet...]"
 // flagMaxCells names the global resource-cap flag.
 const flagMaxCells = "max-cells"
 
-// Version is a build version string, supplied by main (ldflags -X) and threaded
-// into the command rather than held in a package-level variable.
-type Version string
-
 // The global logging flag names, read back from the parsed command.
 const (
 	flagLogLevel  = "log-level"
 	flagLogFormat = "log-format"
 )
 
-// Command builds the root tsv command with the given version. A Before
-// hook configures the default structured logger from the global flags so that
-// diagnostics (and the top-level error) log consistently to stderr.
-func Command(v Version) *cli.Command {
-	return &cli.Command{
+// Command returns the command tree of the program.
+func Command(env Env) *cli.Command {
+	root := &cli.Command{
 		Name:                       name,
 		Usage:                      usage,
 		Description:                description,
-		Version:                    string(v),
+		Version:                    env.Version,
 		EnableShellCompletion:      true,
 		ShellCompletionCommandName: builtinCompletionName,
 		DefaultCommand:             cmdRender,
-		Before:                     configureLogger,
-		Flags:                      append(loggerFlags(), maxCellsFlag()),
+		Writer:                     env.Out,
+		ErrWriter:                  env.Err,
+		Before:                     checkGlobals,
+		// Main reports an error, so the library must not.
+		ExitErrHandler: func(context.Context, *cli.Command, error) {},
+		Flags:          append(loggerFlags(), maxCellsFlag()),
 		Commands: []*cli.Command{
-			renderCommand(),
-			parseCommand(),
-			fromJSONCommand(),
-			checkCommand(),
-			explainCommand(),
-			evalCommand(),
-			applyCommand(),
-			serveCommand(),
-			dataCommand(),
-			tuiCommand(),
+			renderCommand(env),
+			parseCommand(env),
+			fromJSONCommand(env),
+			checkCommand(env),
+			explainCommand(env),
+			evalCommand(env),
+			applyCommand(env),
+			serveCommand(env),
+			dataCommand(env),
+			tuiCommand(env),
 			completionCommand(),
 			manCommand(),
 		},
 	}
+	refuseBadFlags(root)
+	return root
 }
 
-// configureLogger installs the default structured logger from the parsed
-// logging flags. The --max-cells resource cap is applied per command (threaded
-// through the compute path and the editing session), not via a global here.
-func configureLogger(ctx context.Context, c *cli.Command) (context.Context, error) {
-	cfg := golog.LoggerConfig{
-		Level:  golog.Level(c.String(flagLogLevel)),
-		Format: golog.Format(c.String(flagLogFormat)),
+// refuseBadFlags makes each command of a tree return a flag error as it is. The library
+// would else print the help into the output of the pipeline.
+func refuseBadFlags(c *cli.Command) {
+	c.OnUsageError = func(_ context.Context, _ *cli.Command, err error, _ bool) error {
+		return constants.ErrInvalidFlag.With(err)
 	}
-	slog.SetDefault(cfg.NewLogger(stderr))
+	for _, sub := range c.Commands {
+		refuseBadFlags(sub)
+	}
+}
+
+// checkGlobals refuses a global flag with a value that has no meaning.
+func checkGlobals(ctx context.Context, c *cli.Command) (context.Context, error) {
+	if err := logging(c).Validate(); err != nil {
+		return ctx, constants.ErrInvalidFlag.With(err)
+	}
+	if n := c.Int(flagMaxCells); n < 0 {
+		return ctx, constants.ErrInvalidFlag.With(nil, flagMaxCells, n)
+	}
 	return ctx, nil
 }
+
+// logging returns the logging configuration of the global flags.
+func logging(c *cli.Command) golog.LoggerConfig {
+	return golog.LoggerConfig{
+		Level:  golog.Level(c.Root().String(flagLogLevel)),
+		Format: golog.Format(c.Root().String(flagLogFormat)),
+	}
+}
+
+// logger returns the logger of a command. It writes to the diagnostics of the process.
+func (e Env) logger(c *cli.Command) *slog.Logger { return logging(c).NewLogger(e.Err) }
 
 // maxCellsFlag caps how large any single formula result or grid may grow, so an
 // untrusted sheet cannot exhaust memory. Zero (the default) keeps DefaultLimits.
@@ -144,14 +171,8 @@ func maxCellsLimits(c *cli.Command) tsvsheet.Limits {
 	return tsvsheet.DefaultLimits()
 }
 
-// loggerFlags builds the global --log-level / --log-format flags.
-//
-// They deliberately carry no Destination. A Destination writes through a pointer
-// fixed when the flag is built, so a package-level target is shared by every
-// root command in the process — two commands parsed concurrently write the same
-// word, which is a data race, and the second parse silently overwrites the
-// first's configuration. The values are read back from the parsed command in
-// configureLogger instead, where they belong to that command alone.
+// loggerFlags builds the global --log-level / --log-format flags. They have no
+// Destination: each command reads its own parsed values.
 func loggerFlags() []cli.Flag {
 	return []cli.Flag{
 		&cli.StringFlag{
@@ -169,31 +190,36 @@ func loggerFlags() []cli.Flag {
 	}
 }
 
-// Run builds and runs the CLI, returning the process exit code: 0 success,
-// 2 syntax error, 1 any other error.
-func Run(ctx context.Context, version Version, args []string) int {
-	err := Command(version).Run(ctx, args)
+// Main runs the program and returns its exit code.
+//
+// Contract:
+//   - M1: 0 is success. 2 is a syntax error of a sheet, or a mistake in the command line.
+//     1 is any other error, and a check that found diagnostics.
+//   - M2: an error is one log record on env.Err. A command that printed its help or its
+//     diagnostics has no record.
+//   - M3: env.Out gets only the result of a command.
+func Main(ctx context.Context, env Env, args []string) ExitCode {
+	root := Command(env)
+	err := root.Run(ctx, args)
+	if err != nil && !isUsage(err) && !isDiagnostics(err) {
+		env.logger(root).ErrorContext(ctx, name, "error", err)
+	}
 	return exitCode(err)
 }
 
-// exitCode maps a run error to a process exit code. A syntax error is exit 2,
-// a usage mistake is exit 2 with its help already printed, diagnostics are
-// exit 1 (already printed by check), and any other error is exit 1 and logged.
-// Only the last two cases log: a mistake the user can see on screen does not
-// belong in the log stream a real failure shares.
-func exitCode(err error) int {
+// exitCode maps an error to the exit code of M1.
+func exitCode(err error) ExitCode {
 	switch {
 	case err == nil:
 		return exitOK
-	case isSyntaxError(err):
-		slog.Error(name, "error", err)
+	case isSyntaxError(err), isUsage(err), isMistake(err):
 		return exitSyntaxError
-	case isUsage(err):
-		return exitSyntaxError
-	case isDiagnostics(err):
-		return exitError
 	default:
-		slog.Error(name, "error", err)
 		return exitError
 	}
+}
+
+// isMistake reports whether an error is about the flags or the number of arguments.
+func isMistake(err error) bool {
+	return errors.Is(err, constants.ErrInvalidFlag) || errors.Is(err, constants.ErrTooManyArguments)
 }

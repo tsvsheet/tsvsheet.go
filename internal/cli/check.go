@@ -33,16 +33,26 @@ func (s checkSources) label(source sourcePath) diagnosticLabel {
 }
 
 // runCheck parses and statically checks every sheet, writing one diagnostic per
-// line to the error stream. Checking continues past a failing sheet — a gate
-// that stopped at the first would hide the rest — and the run exits with the
-// severest outcome any sheet produced: ErrSyntax on a parse failure (exit 2),
-// ErrDiagnostics for findings (exit 1), or nil when every sheet is clean.
+// line to the error stream. A sheet that cannot be read or parsed is a line too,
+// so the reader learns which sheet it was. Checking continues past a failing
+// sheet — a gate that stopped at the first would hide the rest — and the run
+// exits with the severest outcome any sheet produced: ErrSyntax on a parse
+// failure (exit 2), ErrDiagnostics for findings (exit 1), or nil when every
+// sheet is clean. Each error also matches ErrDiagnostics, because it is reported.
 func runCheck(streams Streams, sources checkSources, limits tsvsheet.Limits) error {
 	var worst error
 	for _, source := range sources {
-		worst = worseOutcome(worst, checkSheet(streams, source, sources.label(source), limits))
+		label := sources.label(source)
+		err := checkSheet(streams, source, label, limits)
+		if err != nil && !isDiagnostics(err) {
+			_, _ = fmt.Fprintf(streams.Err, "%s%v\n", label, err)
+		}
+		worst = worseOutcome(worst, err)
 	}
-	return worst
+	if worst == nil {
+		return nil
+	}
+	return constants.ErrDiagnostics.With(worst)
 }
 
 // checkSheet checks one sheet, labelling its diagnostics for the caller.
@@ -117,7 +127,7 @@ func isSyntaxError(err error) bool { return errors.Is(err, tsvsheet.ErrSyntax) }
 func isDiagnostics(err error) bool { return errors.Is(err, constants.ErrDiagnostics) }
 
 // checkCommand builds the `check` command.
-func checkCommand() *cli.Command {
+func checkCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      cmdCheck,
 		Usage:     "Validate spreadsheets and report diagnostics.",
@@ -134,9 +144,8 @@ Examples:
   tsv check sheet.tsvt
   tsv check *.tsvt
   cat sheet.tsvt | tsv check`,
-		Action: func(_ context.Context, c *cli.Command) error {
-			streams := Streams{In: stdin, Out: c.Root().Writer, Err: stderr}
-			return runCheck(streams, positional(c.Args().Slice()).sheets(), maxCellsLimits(c))
+		Action: func(ctx context.Context, c *cli.Command) error {
+			return runCheck(env.streams(ctx), positional(c.Args().Slice()).sheets(), maxCellsLimits(c))
 		},
 	}
 }

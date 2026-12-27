@@ -32,9 +32,9 @@ same command tree that serves --help.
 Examples:
   tsv man | man -l -        # read it now
   tsv man > tsv.1           # what packagers install as man1/tsv.1`,
-		Action: func(_ context.Context, c *cli.Command) error {
+		Action: atMost(0, func(_ context.Context, c *cli.Command) error {
 			return runMan(c.Root().Writer, c.Root())
-		},
+		}),
 	}
 }
 

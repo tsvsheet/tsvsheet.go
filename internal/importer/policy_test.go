@@ -70,7 +70,7 @@ func TestIsLoopback(t *testing.T) {
 		"":            false, // empty is not loopback
 	}
 	for host, want := range cases {
-		assert.Equal(t, want, IsLoopback(host), string(host))
+		assert.Equal(t, want, isLoopback(host), string(host))
 	}
 }
 
