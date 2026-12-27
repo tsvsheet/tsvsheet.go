@@ -48,17 +48,6 @@ func (m Model) frozenRow(row int) bool {
 	return m.state.View.FreezeRows[int(axisPos(row+1))]
 }
 
-// visibleCols lists the 0-based columns to render, in order.
-func (m Model) visibleCols() []int {
-	cols := make([]int, 0, m.width())
-	for c := 0; c < m.width(); c++ {
-		if !m.hiddenCol(c) {
-			cols = append(cols, c)
-		}
-	}
-	return cols
-}
-
 // rowLabel is the gutter text for a row: its own 1-based number, prefixed with
 // a marker when rows above it were skipped, so a reader sees that the numbering
 // jumped on purpose.
@@ -68,36 +57,6 @@ func (m Model) rowLabel(row int) displayText {
 		return "⋯" + label
 	}
 	return label
-}
-
-// onVisibleRow pulls a cursor row onto one that is actually rendered, so
-// re-hiding never strands the cursor on a row that just disappeared.
-func (m Model) onVisibleRow(row int) int {
-	for at := row; at < m.height(); at++ {
-		if !m.hiddenRow(at) {
-			return at
-		}
-	}
-	for at := row; at >= 0; at-- {
-		if !m.hiddenRow(at) {
-			return at
-		}
-	}
-	return row
-}
-
-// onVisibleCol is onVisibleRow for the column axis.
-func (m Model) onVisibleCol(col int) int {
-	cols := m.visibleCols()
-	for _, c := range cols {
-		if c >= col {
-			return c
-		}
-	}
-	if len(cols) > 0 {
-		return cols[len(cols)-1]
-	}
-	return col
 }
 
 // skippedAbove reports whether the row immediately above this one is hidden, so

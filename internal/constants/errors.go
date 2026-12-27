@@ -32,6 +32,7 @@ const (
 	ErrMultiCellExpression errs.Const = "expression must be a single cell: it may not contain tab or newline characters"
 	ErrOpenFile            errs.Const = "failed to open file"
 	ErrOutsideGrid         errs.Const = "cell is outside the computed grid"
+	ErrSaveConflict        errs.Const = "another program changed the file"
 	ErrSourceChanged       errs.Const = "file changed on disk — reopen"
 	ErrTooManyArguments    errs.Const = "too many arguments"
 	ErrUnknownHiddenPolicy errs.Const = "unknown hidden policy"

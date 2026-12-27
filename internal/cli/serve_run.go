@@ -81,9 +81,9 @@ func serveSheet(ctx context.Context, env Env, at binding, cfg editorConfig) erro
 const defaultRefresh = time.Second
 
 // loadServer reads the spreadsheet file into a session and builds the HTTP
-// server with a saver and the effective auto-refresh cadence.
+// server with the effective auto-refresh cadence.
 func loadServer(cfg editorConfig) (serve.Server, error) {
-	sess, persist, err := loadEditable(cfg)
+	sess, err := loadEditable(cfg)
 	if err != nil {
 		return serve.Server{}, err
 	}
@@ -91,7 +91,7 @@ func loadServer(cfg editorConfig) (serve.Server, error) {
 	if err != nil {
 		return serve.Server{}, err
 	}
-	return serve.NewServer(sess, persist, next), nil
+	return serve.NewServer(sess, next, cfg.compute.now), nil
 }
 
 // buildRefresh is the auto-refresh cadence shared by serve and the TUI: an

@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tsvsheet/go-tsvsheet"
 
+	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 	"github.com/tsvsheet/tsvsheet.go/internal/refresh"
 	"github.com/tsvsheet/tsvsheet.go/internal/session"
 )
@@ -25,13 +26,28 @@ var sampleSheet = []byte(
 		"Bob\t4\t5\t=B3+C3\n",
 )
 
-// testServer builds a server over a fresh session and records whether save ran.
-func testServer(t *testing.T) (Server, *bool) {
+// memory is a store in memory. saveErr, when set, is what a save returns.
+type memory struct {
+	saveErr error
+	data    []byte
+}
+
+func (m *memory) Load() ([]byte, error) { return m.data, nil }
+
+func (m *memory) Save(data []byte) error {
+	if m.saveErr == nil {
+		m.data = data
+	}
+	return m.saveErr
+}
+
+// testServer builds a server over a fresh session, and returns the store it saves to.
+func testServer(t *testing.T) (Server, *memory) {
 	t.Helper()
-	sess, err := session.New(sampleSheet)
+	store := &memory{data: sampleSheet}
+	sess, err := session.New(sampleSheet, session.Config{Store: store})
 	require.NoError(t, err)
-	saved := false
-	return NewServer(sess, func() error { saved = true; return nil }, nil), &saved
+	return NewServer(sess, nil, time.Now), store
 }
 
 // do issues a request against a server's handler and returns the recorder.
@@ -97,23 +113,40 @@ func TestSetCell_BadBody(t *testing.T) {
 func TestSave_OK(t *testing.T) {
 	t.Parallel()
 
-	srv, saved := testServer(t)
+	srv, store := testServer(t)
+	do(t, srv, http.MethodPut, "/api/cell", `{"row":0,"col":0,"text":"mine"}`)
 	rec := do(t, srv, http.MethodPost, "/api/save", "")
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.True(t, *saved)
+	assert.Contains(t, string(store.data), "mine\tb")
 	assert.Contains(t, rec.Body.String(), `"saved":true`)
 }
 
 func TestSave_Error(t *testing.T) {
 	t.Parallel()
 
-	sess, err := session.New(sampleSheet)
-	require.NoError(t, err)
-	srv := NewServer(sess, func() error { return errors.New("disk full") }, nil)
-
+	srv, store := testServer(t)
+	store.saveErr = errors.New("disk full")
 	rec := do(t, srv, http.MethodPost, "/api/save", "")
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	assert.Contains(t, rec.Body.String(), "disk full")
+}
+
+// TestSave_AConflictNeedsADecision proves that a save does not replace the changes of
+// another program, unless the request says so.
+func TestSave_AConflictNeedsADecision(t *testing.T) {
+	t.Parallel()
+
+	srv, store := testServer(t)
+	store.data = []byte("theirs\n")
+	for _, target := range []string{"/api/save", "/api/save?overwrite=false"} {
+		rec := do(t, srv, http.MethodPost, target, "")
+		require.Equal(t, http.StatusConflict, rec.Code)
+		assert.Contains(t, rec.Body.String(), constants.ErrSaveConflict.Error())
+		assert.Equal(t, "theirs\n", string(store.data))
+	}
+	rec := do(t, srv, http.MethodPost, "/api/save?overwrite=true", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, sampleSheet, store.data)
 }
 
 func TestExplain_OK(t *testing.T) {
@@ -148,9 +181,9 @@ func TestExplain_OutOfGrid(t *testing.T) {
 func TestConfig_RefreshMillis(t *testing.T) {
 	t.Parallel()
 
-	sess, err := session.New([]byte("=now()\n"))
+	sess, err := session.New([]byte("=now()\n"), session.Config{})
 	require.NoError(t, err)
-	srv := NewServer(sess, func() error { return nil }, refresh.Every(2*time.Second))
+	srv := NewServer(sess, refresh.Every(2*time.Second), time.Now)
 
 	rec := do(t, srv, http.MethodGet, "/api/config", "")
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -164,9 +197,9 @@ func TestConfig_NoRefresh(t *testing.T) {
 	srv, _ := testServer(t) // nil refresh
 	assert.Contains(t, do(t, srv, http.MethodGet, "/api/config", "").Body.String(), `"next_refresh_millis":0`)
 
-	sess, err := session.New(sampleSheet)
+	sess, err := session.New(sampleSheet, session.Config{})
 	require.NoError(t, err)
-	zero := NewServer(sess, func() error { return nil }, refresh.Every(0))
+	zero := NewServer(sess, refresh.Every(0), time.Now)
 	assert.Contains(t, do(t, zero, http.MethodGet, "/api/config", "").Body.String(), `"next_refresh_millis":0`)
 }
 
@@ -235,4 +268,17 @@ func TestUI_ServesHTML(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), "<!doctype html>")
 	assert.Contains(t, rec.Header().Get("Content-Type"), "text/html")
+}
+
+// TestConfig_CountsFromTheClockOfTheServer proves that the next refresh depends on the
+// injected clock.
+func TestConfig_CountsFromTheClockOfTheServer(t *testing.T) {
+	t.Parallel()
+
+	due := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	sess, err := session.New(sampleSheet, session.Config{})
+	require.NoError(t, err)
+	srv := NewServer(sess, due.Sub, func() time.Time { return due.Add(-7 * time.Second) })
+	rec := do(t, srv, http.MethodGet, "/api/config", "")
+	assert.JSONEq(t, `{"next_refresh_millis":7000}`, rec.Body.String())
 }

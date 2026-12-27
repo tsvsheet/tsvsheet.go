@@ -12,31 +12,34 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tsvsheet/go-tsvsheet"
+
+	"github.com/tsvsheet/tsvsheet.go/internal/constants"
+	"github.com/tsvsheet/tsvsheet.go/internal/session"
 )
 
-func TestSaver_WriteError(t *testing.T) {
+func TestEditedFile_WriteError(t *testing.T) {
 	t.Parallel()
 
 	source := sheetFile(t)
-	sess, _, err := loadEditable(editing(source))
+	sess, err := loadEditable(editing(source))
 	require.NoError(t, err)
 
 	// A directory path cannot be written as a file.
-	err = saver(sess, sourcePath(t.TempDir()))()
+	err = editedFile{source: sourcePath(t.TempDir())}.Save(sess.Source())
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrWriteFile)
 }
 
-// TestSaver_ConfinedWrite proves the save contract: the bytes land in the
+// TestEditedFile_ConfinedWrite proves the save contract: the bytes land in the
 // sheet, and no staging file is left behind.
-func TestSaver_ConfinedWrite(t *testing.T) {
+func TestEditedFile_ConfinedWrite(t *testing.T) {
 	t.Parallel()
 
 	source := sheetFile(t)
-	sess, _, err := loadEditable(editing(source))
+	sess, err := loadEditable(editing(source))
 	require.NoError(t, err)
 
-	require.NoError(t, saver(sess, source)())
+	require.NoError(t, sess.Save(session.SaveChecked))
 
 	saved, err := os.ReadFile(string(source))
 	require.NoError(t, err)
@@ -45,10 +48,10 @@ func TestSaver_ConfinedWrite(t *testing.T) {
 	assert.Equal(t, []string{"s.tsvt"}, filesIn(t, filepath.Dir(string(source))), "the staging file is renamed away")
 }
 
-// TestSaver_SymlinkOutOfTheDirectoryIsRefused is the confinement contract: a
+// TestEditedFile_SymlinkOutOfTheDirectoryIsRefused is the confinement contract: a
 // sheet path that is a symlink pointing outside its own directory must not be
 // usable to overwrite the file it points at.
-func TestSaver_SymlinkOutOfTheDirectoryIsRefused(t *testing.T) {
+func TestEditedFile_SymlinkOutOfTheDirectoryIsRefused(t *testing.T) {
 	t.Parallel()
 
 	victimDir := t.TempDir()
@@ -59,32 +62,60 @@ func TestSaver_SymlinkOutOfTheDirectoryIsRefused(t *testing.T) {
 	link := filepath.Join(sheetDir, "sheet.tsvt")
 	require.NoError(t, os.Symlink(victim, link))
 
-	sess, _, err := loadEditable(editing(sheetFile(t)))
+	sess, err := loadEditable(editing(sheetFile(t)))
 	require.NoError(t, err)
 
 	// The rename targets the link name inside the confined root; the victim
 	// outside the root must be untouched either way.
-	_ = saver(sess, sourcePath(link))()
+	_ = editedFile{source: sourcePath(link)}.Save(sess.Source())
 
 	after, err := os.ReadFile(victim)
 	require.NoError(t, err)
 	assert.Equal(t, "do not clobber\n", string(after), "the symlink target was not overwritten")
 }
 
-// TestSaver_BareFilenameSavesInTheWorkingDirectory covers the no-directory
+// TestEditedFile_BareFilenameSavesInTheWorkingDirectory covers the no-directory
 // case: `tsv serve sheet.tsvt` splits to an empty dir, which must become ".".
-func TestSaver_BareFilenameSavesInTheWorkingDirectory(t *testing.T) {
+func TestEditedFile_BareFilenameSavesInTheWorkingDirectory(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "bare.tsvt"), []byte("1\t2\n"), 0o600))
 	t.Chdir(dir)
 
-	sess, _, err := loadEditable(editing(sourcePath("bare.tsvt")))
+	sess, err := loadEditable(editing(sourcePath("bare.tsvt")))
 	require.NoError(t, err)
-	require.NoError(t, saver(sess, sourcePath("bare.tsvt"))())
+	require.NoError(t, sess.Save(session.SaveChecked))
 
 	saved, err := os.ReadFile(filepath.Join(dir, "bare.tsvt"))
 	require.NoError(t, err)
 	assert.Equal(t, "1\t2\n", string(saved))
+}
+
+// TestLoadEditable_DoesNotReplaceAnotherProgramsFile proves, with real files, that a save
+// compares the sheet with what was loaded, and that it creates a deleted file again.
+func TestLoadEditable_DoesNotReplaceAnotherProgramsFile(t *testing.T) {
+	t.Parallel()
+
+	source := sheetFile(t)
+	sess, err := loadEditable(editing(source))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(string(source), []byte("theirs\n"), 0o600))
+
+	require.ErrorIs(t, sess.Save(session.SaveChecked), constants.ErrSaveConflict)
+	assert.Equal(t, "theirs\n", readFile(t, source))
+	require.NoError(t, sess.Save(session.SaveForced))
+	assert.Equal(t, sampleSheet, readFile(t, source))
+
+	require.NoError(t, os.Remove(string(source)))
+	require.NoError(t, sess.Save(session.SaveChecked))
+	assert.Equal(t, sampleSheet, readFile(t, source))
+}
+
+// readFile returns the content of a sheet file.
+func readFile(t *testing.T, source sourcePath) string {
+	t.Helper()
+	data, err := os.ReadFile(string(source))
+	require.NoError(t, err)
+	return string(data)
 }
 
 // filesIn returns the names of the files of a directory.

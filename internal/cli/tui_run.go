@@ -8,7 +8,6 @@ import (
 
 	"github.com/tsvsheet/go-tsvsheet"
 
-	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 	"github.com/tsvsheet/tsvsheet.go/internal/session"
 	"github.com/tsvsheet/tsvsheet.go/internal/tui"
 )
@@ -24,7 +23,7 @@ func runTUI(ctx context.Context, env Env, cfg editorConfig) error {
 		// No loader: the pager reads one file, so a reference to another sheet is #REF!.
 		return env.Terminal(ctx, tui.NewPager(windowed, cfg.compute.options(""), drift), env.In, env.Out)
 	}
-	sess, persist, err := loadEditable(cfg)
+	sess, err := loadEditable(cfg)
 	if err != nil {
 		return err
 	}
@@ -32,7 +31,7 @@ func runTUI(ctx context.Context, env Env, cfg editorConfig) error {
 	if err != nil {
 		return err
 	}
-	return env.Terminal(ctx, tui.New(sess, tui.Saver(persist), next), env.In, env.Out)
+	return env.Terminal(ctx, tui.New(sess, next, env.Now), env.In, env.Out)
 }
 
 // openWindowed opens the file through the engine's residency policy — one
@@ -84,29 +83,28 @@ func windowOf(f windowFile, limits tsvsheet.Limits) (*tsvsheet.WindowedSheet, fu
 	return windowed, sourceDrift(f, info), f.Close
 }
 
-// loadEditable reads a file-backed spreadsheet into a session and returns it
-// with a persist function that writes edits back to that file. Shared by serve
-// and tui, both of which require a file source so edits can be saved.
+// loadEditable reads a file-backed spreadsheet into a session that saves back to that file.
+// Shared by serve and tui, both of which require a file source so edits can be saved.
 //
 // References of the sheet resolve within its own directory (or any path, unconfined), and
 // a refresh of its imports drops the cached ones.
-func loadEditable(cfg editorConfig) (*session.Session, func() error, error) {
+func loadEditable(cfg editorConfig) (*session.Session, error) {
 	if cfg.source.isStdin() {
 		const msg = "requires a spreadsheet file path (e.g. `tsv serve sheet sheet.tsvt`)"
-		return nil, nil, tsvsheet.ErrInvalidValue.With(nil, "message", msg)
+		return nil, tsvsheet.ErrInvalidValue.With(nil, "message", msg)
 	}
-	src, err := os.ReadFile(filepath.Clean(string(cfg.source)))
+	file := editedFile{source: cfg.source}
+	src, err := file.Load()
 	if err != nil {
-		return nil, nil, constants.ErrOpenFile.With(err)
+		return nil, err
 	}
-	if vetErr := vetBytes(src, cfg.compute.limits); vetErr != nil {
-		return nil, nil, vetErr
+	if err := vetBytes(src, cfg.compute.limits); err != nil {
+		return nil, err
 	}
-	opts := cfg.compute.options(cfg.source)
-	sess, err := session.NewEmbeddable(src, opts.Loader, opts.Base, opts.Limits, opts.Fetcher)
-	if err != nil {
-		return nil, nil, err
-	}
-	wireRefresh(sess, cfg.compute.cache)
-	return sess, saver(sess, cfg.source), nil
+	return session.New(src, session.Config{
+		Now:          cfg.compute.now,
+		ClearImports: cfg.compute.clearImports,
+		Store:        file,
+		Compute:      cfg.compute.options(cfg.source),
+	})
 }

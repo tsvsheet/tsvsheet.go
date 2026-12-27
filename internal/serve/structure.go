@@ -22,79 +22,46 @@ type (
 	}
 )
 
-// handleStructure applies a row/column insert or delete and returns the new
-// state; an unknown op, or a negative row/col, is a 400. The negative-index
-// guard is defense in depth: the engine's InsertRow/InsertCol clamp the upper
-// bound but a released engine panics on a negative index, so an untrusted
-// request must be rejected at the boundary before it reaches the session.
+// handleStructure applies a structural edit and returns the new state. An unknown op is a
+// 400. An edit that the session refuses, such as one with a negative row, is a 422.
 func (srv Server) handleStructure(w http.ResponseWriter, r *http.Request) {
 	var req structureRequest
 	if !decode(w, r, &req) {
 		return
 	}
-	if req.Row < 0 || req.Col < 0 {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			tsvsheet.ErrInvalidValue.With(nil, "cell", "row and col must be non-negative"),
-		)
+	edit, err := srv.structuralEdit(req.Op)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := srv.structuralEdit(req); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if err := edit(tsvsheet.Address{Row: req.Row, Col: req.Col}); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, srv.session.Snapshot())
 }
 
-// structuralEdit applies one structural request, or reports ErrInvalidValue
-// for an operation this server does not implement. It is a function rather
-// than inline handler code so the error a caller receives can be matched by
-// identity in a test, not merely recognised as a 400.
-func (srv Server) structuralEdit(req structureRequest) error {
-	if !srv.applyStructure(req.Op, tsvsheet.Address{Row: req.Row, Col: req.Col}) {
-		return tsvsheet.ErrInvalidValue.With(nil, "op", string(req.Op))
-	}
-	return nil
-}
-
-// applyStructure dispatches a structural op to the session; the boolean reports
-// whether the op was recognised.
-func (srv Server) applyStructure(op structureOp, at tsvsheet.Address) bool {
+// structuralEdit returns the edit that an op names, or ErrInvalidValue for an op that this
+// server does not have.
+func (srv Server) structuralEdit(op structureOp) (func(tsvsheet.Address) error, error) {
 	switch op {
 	case opInsertRow:
-		srv.session.InsertRow(at)
+		return srv.session.InsertRow, nil
 	case opDeleteRow:
-		srv.session.DeleteRow(at)
+		return srv.session.DeleteRow, nil
 	case opInsertCol:
-		srv.session.InsertCol(at)
+		return srv.session.InsertCol, nil
 	case opDeleteCol:
-		srv.session.DeleteCol(at)
+		return srv.session.DeleteCol, nil
 	case opDuplicateRow:
-		srv.session.DuplicateRow(at)
+		return srv.session.DuplicateRow, nil
 	case opDuplicateCol:
-		srv.session.DuplicateCol(at)
-	case opFillDown, opFillRight:
-		srv.fillFromNeighbor(op, at)
-	default:
-		return false
-	}
-	return true
-}
-
-// fillFromNeighbor applies the single-cell fill ops: fill-down copies the cell
-// above the selection into it, fill-right the cell to its left — Excel's
-// Ctrl+D/Ctrl+R on a single cell. A selection on the top row (or leftmost
-// column) has no source neighbor and is a no-op, as in Excel.
-func (srv Server) fillFromNeighbor(op structureOp, at tsvsheet.Address) {
-	from := tsvsheet.Address{Row: at.Row - 1, Col: at.Col}
-	switch op {
+		return srv.session.DuplicateCol, nil
+	case opFillDown:
+		return srv.session.FillDown, nil
 	case opFillRight:
-		from = tsvsheet.Address{Row: at.Row, Col: at.Col - 1}
-	case opInsertRow, opDeleteRow, opInsertCol, opDeleteCol, opDuplicateRow, opDuplicateCol, opFillDown:
+		return srv.session.FillRight, nil
+	default:
+		return nil, tsvsheet.ErrInvalidValue.With(nil, "op", string(op))
 	}
-	if from.Row < 0 || from.Col < 0 {
-		return
-	}
-	srv.session.Fill(from, tsvsheet.Span{From: at, To: at})
 }

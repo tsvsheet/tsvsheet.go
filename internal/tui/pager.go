@@ -96,7 +96,8 @@ func (p Pager) fetched(top int) Pager {
 			return p
 		}
 	}
-	p.window, p.err = p.sheet.ComputeRows(p.top, p.visible(), p.opts)
+	window, err := p.sheet.ComputeRows(p.top, p.visible(), p.opts)
+	p.window, p.err = printableGrid(window), err
 	return p
 }
 
@@ -106,7 +107,7 @@ func (p Pager) View() string {
 		return ""
 	}
 	if p.err != nil {
-		return fmt.Sprintf("error: %v\n\nq quits\n", p.err)
+		return fmt.Sprintf("error: %s\n\nq quits\n", printable(displayText(p.err.Error())))
 	}
 	widths := columnWidths(p.window)
 	lines := make([]string, 0, len(p.window))

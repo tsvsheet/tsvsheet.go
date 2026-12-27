@@ -19,7 +19,7 @@ func TestSessionPreservesTheFileThroughEdits(t *testing.T) {
 		"#.hide\tcols(range(C:C))\n" +
 		"name\tqty\tscratch\nwidget\t3\tx\n"
 
-	s, err := session.New([]byte(src))
+	s, err := session.New([]byte(src), session.Config{})
 	require.NoError(t, err)
 
 	// Untouched, the file comes back byte-identical.
@@ -39,10 +39,10 @@ func TestSessionShiftsDirectivesWithTheGrid(t *testing.T) {
 
 	s, err := session.New([]byte(
 		"#.header\trows(count(1))\n#.hide\tcols(range(C:C))\nname\tqty\tscratch\nwidget\t3\tx\n",
-	))
+	), session.Config{})
 	require.NoError(t, err)
 
-	s.InsertRow(tsvsheet.Address{Row: 0, Col: 0})
+	require.NoError(t, s.InsertRow(tsvsheet.Address{Row: 0, Col: 0}))
 	saved := string(s.Source())
 	assert.Contains(t, saved, "#.header\trows(count(2))")
 	assert.Contains(t, saved, "#.hide\tcols(range(C:C))")
@@ -53,7 +53,7 @@ func TestSessionStateCarriesTheView(t *testing.T) {
 
 	s, err := session.New([]byte(
 		"#.header\trows(count(1))\n#.freeze\trows(count(1), count(-1))\nname\tqty\nwidget\t3\ntotal\t3\n",
-	))
+	), session.Config{})
 	require.NoError(t, err)
 
 	state := s.Snapshot()
@@ -65,7 +65,7 @@ func TestSessionStateCarriesTheView(t *testing.T) {
 func TestSessionReportsDirectiveDiagnostics(t *testing.T) {
 	t.Parallel()
 
-	s, err := session.New([]byte("#.hide\trows(3)\nname\t=BADFN(1)\n"))
+	s, err := session.New([]byte("#.hide\trows(3)\nname\t=BADFN(1)\n"), session.Config{})
 	require.NoError(t, err)
 
 	diags := s.Snapshot().Diagnostics
@@ -80,7 +80,7 @@ func TestIsVolatileAndRecompute(t *testing.T) {
 
 	// sampleSheet has no clock functions.
 	assert.False(t, newSession(t).IsVolatile())
-	v, err := session.New([]byte("=volatile(now())\n"))
+	v, err := session.New([]byte("=volatile(now())\n"), session.Config{})
 	require.NoError(t, err)
 	assert.True(t, v.IsVolatile())
 
@@ -104,7 +104,7 @@ func TestVolatileSchedules(t *testing.T) {
 
 	assert.Empty(t, newSession(t).VolatileSchedules())
 
-	v, err := session.New([]byte("=volatile(rand(), \"5m\")\n"))
+	v, err := session.New([]byte("=volatile(rand(), \"5m\")\n"), session.Config{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"5m"}, v.VolatileSchedules())
 }
@@ -114,7 +114,7 @@ func TestTickAdvancesEachRecompute(t *testing.T) {
 
 	// tick() reads the pass ordinal, which advances on every recompute so a
 	// refreshing frontend can drive frame-based animation.
-	s, err := session.New([]byte("=tick()\n"))
+	s, err := session.New([]byte("=tick()\n"), session.Config{})
 	require.NoError(t, err)
 	assert.Equal(t, "0", s.Snapshot().Computed[0][0])  // first pass
 	assert.Equal(t, "1", s.Recompute().Computed[0][0]) // next pass

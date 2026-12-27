@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -35,11 +36,11 @@ func FuzzRunTerminal(f *testing.F) {
 		f.Add([]byte(keys))
 	}
 	f.Fuzz(func(t *testing.T, keys []byte) {
-		sess, err := session.New([]byte(sampleSheet))
+		sess, err := session.New([]byte(sampleSheet), session.Config{})
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		model := tui.New(sess, func() error { return nil }, nil)
+		model := tui.New(sess, nil, time.Now)
 		err = RunTerminal(ctx, model, &endingReader{end: cancel, keys: keys}, io.Discard)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("keys %q: %v", keys, err)

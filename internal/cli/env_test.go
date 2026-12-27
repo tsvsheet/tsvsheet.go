@@ -209,9 +209,9 @@ func TestEnvStreamsKeepARegularFile(t *testing.T) {
 func TestRunTerminalEndsWithTheUserOrTheContext(t *testing.T) {
 	t.Parallel()
 
-	sess, err := session.New([]byte(sampleSheet))
+	sess, err := session.New([]byte(sampleSheet), session.Config{})
 	require.NoError(t, err)
-	model := tui.New(sess, func() error { return nil }, nil)
+	model := tui.New(sess, nil, time.Now)
 	require.NoError(t, RunTerminal(t.Context(), model, strings.NewReader("q"), io.Discard))
 
 	ctx, cancel := context.WithCancel(t.Context())

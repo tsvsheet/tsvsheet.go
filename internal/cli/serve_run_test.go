@@ -2,6 +2,7 @@ package cli
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,9 +19,9 @@ import (
 func TestBuildRefresh(t *testing.T) {
 	t.Parallel()
 
-	plain, err := session.New([]byte(sampleSheet)) // no clock functions
+	plain, err := session.New([]byte(sampleSheet), session.Config{}) // no clock functions
 	require.NoError(t, err)
-	volatile, err := session.New([]byte("=volatile(now())\n"))
+	volatile, err := session.New([]byte("=volatile(now())\n"), session.Config{})
 	require.NoError(t, err)
 
 	// An explicit interval wins.
@@ -90,20 +91,6 @@ func TestLoadServer_SyntaxError(t *testing.T) {
 	assert.ErrorIs(t, err, tsvsheet.ErrSyntax)
 }
 
-func TestSaver_WritesFile(t *testing.T) {
-	t.Parallel()
-
-	source := sheetFile(t)
-	sess, _, err := loadEditable(editing(source))
-	require.NoError(t, err)
-
-	require.NoError(t, saver(sess, source)())
-
-	written, err := os.ReadFile(string(source))
-	require.NoError(t, err)
-	assert.Equal(t, sampleSheet, string(written))
-}
-
 // nonLoopbackHost is a bind address that is not loopback, exercising the
 // exposure guard and warning paths.
 const nonLoopbackHost = "0.0.0.0"
@@ -112,7 +99,7 @@ func TestBuildRefresh_ScheduledCadence(t *testing.T) {
 	t.Parallel()
 
 	// A volatile() carrying its own isnow/duration cadence drives that cadence.
-	scheduled, err := session.New([]byte("=volatile(rand(), \"5m\")\n"))
+	scheduled, err := session.New([]byte("=volatile(rand(), \"5m\")\n"), session.Config{})
 	require.NoError(t, err)
 	next, err := buildRefresh("", scheduled)
 	require.NoError(t, err)
@@ -178,4 +165,21 @@ func TestServeSheet_Exposed(t *testing.T) {
 
 	_, err = runCLI(t, exposed("/no/such.tsvt")...)
 	assert.ErrorIs(t, err, constants.ErrOpenFile)
+}
+
+// TestLoadServer_UsesTheClockOfTheProgram proves that the injected clock reaches the values of
+// the sheet and the refresh cadence.
+func TestLoadServer_UsesTheClockOfTheProgram(t *testing.T) {
+	t.Parallel()
+
+	cfg := editing(sourcePath(writeTemp(t, "s.tsvt", "=now()\n")))
+	cfg.compute.now = func() time.Time { return time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC) }
+	cfg.refresh = "5s"
+	editor, err := loadServer(cfg)
+	require.NoError(t, err)
+	for target, want := range map[string]string{"/api/state": "2001-02-03", "/api/config": "5000"} {
+		rec := httptest.NewRecorder()
+		editor.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		assert.Contains(t, rec.Body.String(), want)
+	}
 }

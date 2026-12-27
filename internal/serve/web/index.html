@@ -418,7 +418,10 @@
 						body: body ? JSON.stringify(body) : undefined,
 					});
 					const payload = await res.json();
-					if (!res.ok) throw new Error(payload.error || res.statusText);
+					if (!res.ok) {
+						const err = new Error(payload.error || res.statusText);
+						throw Object.assign(err, { status: res.status });
+					}
 					return payload;
 				}
 
@@ -503,12 +506,19 @@
 				}
 
 				// refreshValues patches cell values in place after a recompute.
-				// Recompute changes only computed values (never the grid's shape or
-				// source), so we update the existing <td> nodes instead of rebuilding
+				// Recompute changes only computed values, so we update the existing <td> nodes instead of rebuilding
 				// the table — preserving selection, reference highlighting, the embed
 				// panel, and scroll position, and avoiding a full-screen flicker on
 				// every auto-refresh tick.
+				// A spill can still change the grid's shape, and then the table is rebuilt.
 				function refreshValues(state) {
+					if (
+						state.computed.length !== sheet.computed.length ||
+						width(state) !== width(sheet)
+					) {
+						render(state);
+						return;
+					}
 					sheet = state;
 					for (let r = 0; r < state.computed.length; r++) {
 						const row = state.computed[r];
@@ -617,7 +627,14 @@
 					els.addr.textContent = a1(sel.row, sel.col);
 				}
 
-				const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+				// step moves a 0-based position to the next one that is not hidden, or
+				// leaves it at an edge.
+				const step = (from, delta, count, hidden) => {
+					if (delta === 0) return from;
+					for (let at = from + delta; at >= 0 && at < count; at += delta)
+						if (!hidden.has(at + 1)) return at;
+					return from;
+				};
 				const MOVES = {
 					ArrowUp: [-1, 0],
 					ArrowDown: [1, 0],
@@ -638,9 +655,10 @@
 					if (MOVES[e.key]) {
 						e.preventDefault();
 						const [dr, dc] = MOVES[e.key];
+						const view = viewOf(sheet);
 						select(
-							clamp(sel.row + dr, 0, rows - 1),
-							clamp(sel.col + dc, 0, cols - 1),
+							step(sel.row, dr, rows, view.hiddenRows),
+							step(sel.col, dc, cols, view.hiddenCols),
 						);
 					} else if (e.key === "Enter") {
 						e.preventDefault();
@@ -692,28 +710,47 @@
 					els.reflegend.classList.toggle("on", prec.length + deps.length > 0);
 				}
 
+				// commit writes the source of one cell, and reports whether the engine
+				// accepted it.
 				async function commit(r, c, text) {
 					try {
 						render(await api("PUT", "/api/cell", { row: r, col: c, text }));
 						select(r, c);
+						return true;
 					} catch (err) {
 						reportError(err);
+						return false;
 					}
 				}
 
+				// editInCell edits a cell in place. Enter and leaving the field commit the
+				// text, and Escape drops it. A refused text stays open for a correction.
+				// Rendering the grid removes the field, and the browser then reports that
+				// the user left it, so a finished edit ignores each further event.
 				function editInCell(td, r, c) {
 					const input = document.createElement("input");
+					let finished = false;
+					const finish = async () => {
+						if (finished) return;
+						finished = true;
+						if (await commit(r, c, input.value)) return;
+						finished = false;
+						input.focus();
+					};
 					input.value = at(sheet.source, r, c);
 					td.replaceChildren(input);
 					input.focus();
 					input.select();
-					input.addEventListener("blur", () => commit(r, c, input.value));
+					input.addEventListener("blur", finish);
 					input.addEventListener("keydown", (e) => {
-						if (e.key === "Enter") input.blur();
-						if (e.key === "Escape") {
-							input.value = at(sheet.source, r, c);
-							input.blur();
+						if (e.key !== "Enter" && e.key !== "Escape") return;
+						e.stopPropagation(); // Enter on the page opens the cell again
+						if (e.key === "Enter") {
+							finish();
+							return;
 						}
+						finished = true;
+						render(sheet);
 					});
 				}
 
@@ -770,11 +807,24 @@
 				els.reveal.addEventListener("click", () => {
 					revealing = !revealing;
 					renderGrid(sheet, width(sheet));
+					renderSelection();
 				});
+
+				// save writes the sheet. When another program changed the file (409), the
+				// user decides whether to replace those changes.
+				async function save() {
+					try {
+						await api("POST", "/api/save");
+					} catch (err) {
+						const question = `${err.message}. Replace its changes?`;
+						if (err.status !== 409 || !window.confirm(question)) throw err;
+						await api("POST", "/api/save?overwrite=true");
+					}
+				}
 
 				els.save.addEventListener("click", async () => {
 					try {
-						await api("POST", "/api/save");
+						await save();
 						render(await api("GET", "/api/state"));
 					} catch (err) {
 						reportError(err);

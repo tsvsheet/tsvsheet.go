@@ -58,15 +58,14 @@ func TestStructure_UnknownOp(t *testing.T) {
 func TestStructure_NegativeIndexRejected(t *testing.T) {
 	t.Parallel()
 
-	// A negative index must be a clean 400 at the boundary, never an engine
-	// slice-bounds panic (insert-row with row:-1 crashes the released engine).
+	// A negative index is an answer to the client, and no panic in the engine.
 	srv, _ := testServer(t)
 	for _, body := range []string{
 		`{"op":"insert-row","row":-1,"col":0}`,
 		`{"op":"insert-col","row":0,"col":-1}`,
 	} {
 		rec := do(t, srv, http.MethodPost, "/api/structure", body)
-		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
 	}
 }
 
@@ -128,7 +127,7 @@ func TestStructureSentinel(t *testing.T) {
 	assert.NotContains(t, rec.Body.String(), tsvsheet.ErrNotFound.Error())
 
 	srv, _ := testServer(t)
-	err := srv.structuralEdit(structureRequest{Op: "nope"})
+	_, err := srv.structuralEdit("nope")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, tsvsheet.ErrInvalidValue)
 	assert.NotErrorIs(t, err, tsvsheet.ErrNotFound)

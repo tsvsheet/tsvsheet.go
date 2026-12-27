@@ -7,15 +7,23 @@ import (
 
 	"github.com/tsvsheet/go-tsvsheet"
 
-	"github.com/tsvsheet/tsvsheet.go/internal/session"
+	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 )
 
-// saver builds the persist function that a long-running frontend holds: it writes the
-// session's current source back to the spreadsheet file. The plain func() error is
-// assignable to both serve.Saver and tui.Saver.
-func saver(sess *session.Session, source sourcePath) func() error {
-	return func() error { return saveSheetFile(source, sess.Source()) }
+// editedFile is the file that an editing session loads its sheet from and saves it to.
+type editedFile struct{ source sourcePath }
+
+// Load reads the file.
+func (f editedFile) Load() ([]byte, error) {
+	src, err := os.ReadFile(filepath.Clean(string(f.source)))
+	if err != nil {
+		return nil, constants.ErrOpenFile.With(err)
+	}
+	return src, nil
 }
+
+// Save replaces the file, as saveSheetFile does.
+func (f editedFile) Save(data []byte) error { return saveSheetFile(f.source, data) }
 
 // saveSheetFile replaces the sheet file with data.
 //

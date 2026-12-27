@@ -2,6 +2,7 @@ package tui
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -13,9 +14,9 @@ import (
 func TestView_DirtyAndDiagnostics(t *testing.T) {
 	t.Parallel()
 
-	s, err := session.New([]byte("=bogus(A1)\n")) // unknown func → diagnostic
+	s, err := session.New([]byte("=bogus(A1)\n"), session.Config{}) // unknown func → diagnostic
 	require.NoError(t, err)
-	m := New(s, nil, nil)
+	m := New(s, nil, time.Now)
 	assert.Contains(t, stripANSI(m.View()), "diagnostic")
 
 	m = press(t, m, "enter")
@@ -28,9 +29,9 @@ func TestView_ErrorCircAndLongValues(t *testing.T) {
 	t.Parallel()
 
 	// #REF!, #CIRC!, and a long literal exercise the error and clip styling.
-	s, err := session.New([]byte("=Z99\t=A2+1\t1234567890\n=B1+1\t5\t6\n"))
+	s, err := session.New([]byte("=Z99\t=A2+1\t1234567890\n=B1+1\t5\t6\n"), session.Config{})
 	require.NoError(t, err)
-	view := stripANSI(New(s, nil, nil).View())
+	view := stripANSI(New(s, nil, time.Now).View())
 	assert.Contains(t, view, "#REF!")
 	assert.Contains(t, view, "#CIRC!")
 	assert.Contains(t, view, "…") // clipped long value
@@ -43,9 +44,7 @@ func TestView_ErrorCircAndLongValues(t *testing.T) {
 func TestGridRow_NeverRenumbersAroundAHiddenRow(t *testing.T) {
 	t.Parallel()
 
-	s, err := session.New([]byte("#.hide\trows(range(2:2))\na\nb\nc\n"))
-	require.NoError(t, err)
-	m := New(s, nil, nil)
+	m, _ := modelOf(t, "#.hide\trows(range(2:2))\na\nb\nc\n")
 
 	assert.Contains(t, m.gridRow(0), "1")
 	assert.Contains(t, m.gridRow(2), "3", "row 3 keeps its number even with row 2 hidden")
@@ -58,9 +57,7 @@ func TestGridRow_NeverRenumbersAroundAHiddenRow(t *testing.T) {
 func TestGutterStyle_MarksTheOneThingATerminalCannotShowByPosition(t *testing.T) {
 	t.Parallel()
 
-	s, err := session.New([]byte("#.freeze\trows(count(1))\na\nb\n"))
-	require.NoError(t, err)
-	m := New(s, nil, nil)
+	m, _ := modelOf(t, "#.freeze\trows(count(1))\na\nb\n")
 
 	assert.NotEqual(t, m.gutterStyle(1).Render("2"), m.gutterStyle(0).Render("1"),
 		"a frozen row's number is styled differently from an ordinary one")

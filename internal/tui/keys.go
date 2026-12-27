@@ -8,63 +8,66 @@ import (
 	"github.com/tsvsheet/go-tsvsheet"
 )
 
-// keyNav handles navigation-mode keys: cursor movement and commands.
+// keyNav handles navigation-mode keys: cursor movement and commands. Each key drops what
+// the key before it asked to confirm, except the key that confirms it.
 func (m Model) keyNav(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	confirming := m.pending
+	m.pending = pendingNothing
 	if moved, handled := m.move(key.String()); handled {
 		return moved, nil
 	}
-	return m.command(key.String())
+	return m.command(key.String(), confirming)
 }
 
-// move applies a cursor movement, reporting whether the key was a movement.
+// move applies a cursor movement, reporting whether the key was a movement. The cursor
+// steps over hidden rows and columns.
 func (m Model) move(key string) (Model, bool) {
 	switch key {
 	case "up", "k":
-		m.row, m.isConfirmingQuit = int(clampDown(cursorPos(m.row))), false
+		m.row = m.rows().stepped(cursorPos(m.row), back)
 	case keyDown, "j":
-		m.row, m.isConfirmingQuit = int(clampUp(cursorPos(m.row), cursorPos(m.height()-1))), false
+		m.row = m.rows().stepped(cursorPos(m.row), forward)
 	case "left", "h":
-		m.col, m.isConfirmingQuit = int(clampDown(cursorPos(m.col))), false
+		m.col = m.cols().stepped(cursorPos(m.col), back)
 	case "right", "l":
-		m.col, m.isConfirmingQuit = int(clampUp(cursorPos(m.col), cursorPos(m.width()-1))), false
+		m.col = m.cols().stepped(cursorPos(m.col), forward)
 	default:
 		return m, false
 	}
-	return m.scrollToCursor(), true
+	return m.settled(), true
 }
 
 // command handles the non-movement navigation keys.
-func (m Model) command(key string) (Model, tea.Cmd) {
+func (m Model) command(key string, confirming pending) (Model, tea.Cmd) {
 	switch key {
 	case keyEnter, "i":
-		m.mode, m.buffer, m.status, m.isConfirmingQuit = modeEdit, m.sourceAt(m.row, m.col), helpEdit, false
+		m.mode, m.buffer, m.status = modeEdit, m.sourceAt(m.row, m.col), helpEdit
 		return m, nil
 	case "ctrl+s":
-		return m.doSave(), nil
+		return m.saved(confirming), nil
 	case "ctrl+d":
-		return m.fillFrom(m.row-1, m.col), nil
+		return m.edited(m.session.FillDown, "Filled."), nil
 	case "ctrl+r":
-		return m.fillFrom(m.row, m.col-1), nil
+		return m.edited(m.session.FillRight, "Filled."), nil
 	case "D":
-		return m.duplicate(m.session.DuplicateRow, "Row duplicated."), nil
+		return m.edited(m.session.DuplicateRow, "Row duplicated."), nil
 	case "C":
-		return m.duplicate(m.session.DuplicateCol, "Column duplicated."), nil
+		return m.edited(m.session.DuplicateCol, "Column duplicated."), nil
 	case "v":
 		return m.toggleReveal(), nil
 	case "R":
 		return m.refreshImports(), nil
 	case "q", keyCtrlC, keyEsc:
-		return m.quit()
+		return m.quit(confirming)
 	default:
-		m.isConfirmingQuit = false
 		return m, nil
 	}
 }
 
 // quit exits, warning once when there are unsaved changes.
-func (m Model) quit() (Model, tea.Cmd) {
-	if m.state.IsDirty && !m.isConfirmingQuit {
-		m.isConfirmingQuit, m.status = true, "Unsaved changes. Press q again to quit, or ctrl+s to save."
+func (m Model) quit(confirming pending) (Model, tea.Cmd) {
+	if m.state.IsDirty && !confirming.isQuit() {
+		m.pending, m.status = pendingQuit, "Unsaved changes. Press q again to quit, or ctrl+s to save."
 		return m, nil
 	}
 	m.isQuitting = true
@@ -91,11 +94,11 @@ func (m Model) commit() Model {
 		m.status = err.Error()
 		return m
 	}
-	return m.refreshedNav()
+	return m.toNav().withState(m.session.Snapshot())
 }
 
 // toNav returns to navigation mode without applying the buffer.
 func (m Model) toNav() Model {
-	m.mode, m.status, m.isConfirmingQuit = modeNav, helpNav, false
+	m.mode, m.status = modeNav, helpNav
 	return m
 }

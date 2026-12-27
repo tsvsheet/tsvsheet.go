@@ -7,7 +7,6 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/importer"
-	"github.com/tsvsheet/tsvsheet.go/internal/session"
 )
 
 // The content-typed import flags (ADR 0006 §7–§8), registered on every command
@@ -52,7 +51,7 @@ func importFlags() []cli.Flag {
 // resolve, and an absolute URL written in the sheet is still denied. Naming the
 // base authorizes the base — it never widens the allowlist, which continues to
 // govern only the URLs a sheet writes for itself.
-func resolveImport(c *cli.Command, base importer.DataBase) (tsvsheet.Fetcher, *importer.Cache, error) {
+func resolveImport(c *cli.Command, base importer.DataBase) (tsvsheet.Fetcher, func(), error) {
 	allow := c.Bool(flagAllowImport)
 	hosts := c.StringSlice(flagImportHost)
 	if allow && len(hosts) == 0 {
@@ -67,7 +66,7 @@ func resolveImport(c *cli.Command, base importer.DataBase) (tsvsheet.Fetcher, *i
 		Timeout:      importTimeout,
 		MaxBytes:     importMaxBytes,
 	}))
-	return cache, cache, nil
+	return cache, cache.Clear, nil
 }
 
 // hostPatterns converts the raw --import-host strings to allowlist patterns.
@@ -77,13 +76,4 @@ func hostPatterns(hosts []string) []importer.HostPattern {
 		patterns[i] = importer.HostPattern(h)
 	}
 	return patterns
-}
-
-// wireRefresh registers the import cache's Clear as the session's refresh hook,
-// so a frontend "refresh imports" action drops cached fetches before recomputing
-// (a no-op when imports are disabled and cache is nil).
-func wireRefresh(sess *session.Session, cache *importer.Cache) {
-	if cache != nil {
-		sess.OnRefresh(cache.Clear)
-	}
 }

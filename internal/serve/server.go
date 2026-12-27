@@ -6,6 +6,7 @@ package serve
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -16,21 +17,17 @@ import (
 	"github.com/tsvsheet/tsvsheet.go/internal/session"
 )
 
-// Saver persists the spreadsheet's current source. It is injected so the server
-// stays filesystem-free and testable.
-type Saver func() error
-
 // Server serves the JSON API and embedded UI for one spreadsheet session.
 type Server struct {
 	session *session.Session
-	save    Saver
+	now     func() time.Time
 	refresh refresh.Next
 }
 
-// NewServer builds a server over a session, a save function, and an auto-refresh
-// cadence (nil disables periodic recomputation of volatile cells).
-func NewServer(s *session.Session, save Saver, next refresh.Next) Server {
-	return Server{session: s, save: save, refresh: next}
+// NewServer builds a server over a session, an auto-refresh cadence (nil disables periodic
+// recomputation of volatile cells), and the clock that the cadence counts from.
+func NewServer(s *session.Session, next refresh.Next, now func() time.Time) Server {
+	return Server{session: s, refresh: next, now: now}
 }
 
 // nextRefreshMillis is the delay until the next auto-refresh, in milliseconds
@@ -39,7 +36,7 @@ func (srv Server) nextRefreshMillis() int {
 	if srv.refresh == nil {
 		return 0
 	}
-	d := srv.refresh(time.Now())
+	d := srv.refresh(srv.now())
 	if d <= 0 {
 		return 0
 	}
@@ -150,14 +147,26 @@ type saveResponse struct {
 	IsSaved bool `json:"saved"`
 }
 
-// handleSave persists the spreadsheet and clears the dirty flag.
-func (srv Server) handleSave(w http.ResponseWriter, _ *http.Request) {
-	if err := srv.save(); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+// handleSave writes the spreadsheet to its store. When another program changed the stored
+// sheet, the answer is 409, and the parameter overwrite=true replaces those changes.
+func (srv Server) handleSave(w http.ResponseWriter, r *http.Request) {
+	mode := session.SaveChecked
+	if r.URL.Query().Get("overwrite") == "true" {
+		mode = session.SaveForced
+	}
+	if err := srv.session.Save(mode); err != nil {
+		writeError(w, saveStatus(err), err)
 		return
 	}
-	srv.session.MarkSaved()
 	writeJSON(w, http.StatusOK, saveResponse{IsSaved: true})
+}
+
+// saveStatus is the status of a save that failed.
+func saveStatus(err error) httpStatus {
+	if errors.Is(err, constants.ErrSaveConflict) {
+		return http.StatusConflict
+	}
+	return http.StatusInternalServerError
 }
 
 // handleExplain traces one cell named by the `cell` query parameter.

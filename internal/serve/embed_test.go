@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,9 +47,11 @@ func TestEmbedded_OK(t *testing.T) {
 		s, err := tsvsheet.Parse([]byte("=output(9)\n"))
 		return s, ref, err
 	}
-	sess, err := session.NewEmbeddable([]byte("=sheet(\"c\")\n"), loader, "root", tsvsheet.DefaultLimits(), nil)
+	sess, err := session.New([]byte("=sheet(\"c\")\n"), session.Config{
+		Compute: tsvsheet.ComputeOptions{Loader: loader, Base: "root"},
+	})
 	require.NoError(t, err)
-	srv := NewServer(sess, func() error { return nil }, nil)
+	srv := NewServer(sess, nil, time.Now)
 
 	rec := do(t, srv, http.MethodGet, "/api/embedded?cell=A1", "")
 	require.Equal(t, http.StatusOK, rec.Code)

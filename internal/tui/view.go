@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/tsvsheet/go-tsvsheet"
 )
 
@@ -19,22 +20,25 @@ type (
 	displayInt  int
 )
 
-// styles for the terminal grid, tuned for a monospace "ledger" look matching
-// the web UI: muted headers, tinted formula cells, flagged error values.
-var (
-	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))
-	headStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Align(lipgloss.Center).Width(cellWidth)
-	dataStyle     = lipgloss.NewStyle().Align(lipgloss.Right).Width(cellWidth)
-	formulaStyle  = lipgloss.NewStyle().Align(lipgloss.Right).Width(cellWidth).Foreground(lipgloss.Color("179"))
-	errStyle      = lipgloss.NewStyle().Align(lipgloss.Right).Width(cellWidth).Foreground(lipgloss.Color("203"))
-	cursorStyle   = lipgloss.NewStyle().Align(lipgloss.Right).Width(cellWidth).Reverse(true)
-	headerRowSty  = lipgloss.NewStyle().Align(lipgloss.Right).Width(cellWidth).Bold(true)
-	frozenSty     = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Align(lipgloss.Center).Width(cellWidth)
-	hiddenSty     = lipgloss.NewStyle().Align(lipgloss.Right).Width(cellWidth).Faint(true)
-	statusStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).MarginTop(1)
-	dirtyStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("179"))
-	formulaBarSty = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+// The colors of the terminal grid: a monospace "ledger" look that matches the web UI.
+const (
+	accent  = lipgloss.Color("39")
+	muted   = lipgloss.Color("245")
+	tinted  = lipgloss.Color("179")
+	flagged = lipgloss.Color("203")
+	plain   = lipgloss.Color("252")
 )
+
+// ink is the style of text in one color.
+func ink(color lipgloss.Color) lipgloss.Style { return lipgloss.NewStyle().Foreground(color) }
+
+// dataStyle is the style of a data cell.
+func dataStyle() lipgloss.Style { return lipgloss.NewStyle().Align(lipgloss.Right).Width(cellWidth) }
+
+// headStyle is the style of a column letter or a row number.
+func headStyle(color lipgloss.Color) lipgloss.Style {
+	return ink(color).Align(lipgloss.Center).Width(cellWidth)
+}
 
 // View implements tea.Model.
 func (m Model) View() string {
@@ -49,9 +53,9 @@ func (m Model) View() string {
 func (m Model) titleBar() string {
 	state := "saved"
 	if m.state.IsDirty {
-		state = dirtyStyle.Render("● unsaved")
+		state = ink(tinted).Render("● unsaved")
 	}
-	return titleStyle.Render("tsvsheet") + "  " + state
+	return ink(accent).Bold(true).Render("tsvsheet") + "  " + state
 }
 
 // formulaBar shows the selected cell's address and its source (a literal or an
@@ -62,19 +66,17 @@ func (m Model) formulaBar() string {
 	if m.mode == modeEdit {
 		source = m.buffer + "▏"
 	}
-	return formulaBarSty.Render(addr+": ") + source
+	return ink(plain).Render(addr+": ") + string(printable(displayText(source)))
 }
 
 // grid renders the visible slice of the computed sheet with column letters, row
 // numbers, and the cursor highlight, scrolled vertically to keep the cursor on
 // screen.
 func (m Model) grid() string {
-	rows := []string{m.columnHeadings()}
-	top, end := m.visibleBounds()
-	for r := top; r < end; r++ {
-		if m.hiddenRow(r) {
-			continue
-		}
+	window := m.rows().window(m.top)
+	rows := make([]string, 0, len(window)+1)
+	rows = append(rows, m.columnHeadings())
+	for _, r := range window {
 		rows = append(rows, m.gridRow(r))
 	}
 	return strings.Join(rows, "\n")
@@ -84,11 +86,11 @@ func (m Model) grid() string {
 // keeping every other column's own letter — hiding column C leaves B beside D,
 // because they are still B and D to every formula in the sheet.
 func (m Model) columnHeadings() string {
-	visible := m.visibleCols()
+	visible := m.cols().window(m.left)
 	cells := make([]string, 0, len(visible)+1)
-	cells = append(cells, headStyle.Render(""))
+	cells = append(cells, headStyle(muted).Render(""))
 	for _, c := range visible {
-		cells = append(cells, headStyle.Render(columnLabel(cursorPos(c))))
+		cells = append(cells, headStyle(muted).Render(columnLabel(cursorPos(c))))
 	}
 	return strings.Join(cells, " ")
 }
@@ -96,7 +98,7 @@ func (m Model) columnHeadings() string {
 // gridRow renders one data row with its row number, which never renumbers: the
 // gutter marks a skip rather than closing it up.
 func (m Model) gridRow(row int) string {
-	visible := m.visibleCols()
+	visible := m.cols().window(m.left)
 	cells := make([]string, 0, len(visible)+1)
 	cells = append(cells, m.gutterStyle(row).Render(string(m.rowLabel(row))))
 	for _, c := range visible {
@@ -110,9 +112,9 @@ func (m Model) gridRow(row int) string {
 // scrolls has no counterpart in a printed grid.
 func (m Model) gutterStyle(row int) lipgloss.Style {
 	if m.frozenRow(row) {
-		return frozenSty
+		return headStyle(accent)
 	}
-	return headStyle
+	return headStyle(muted)
 }
 
 // renderCell styles one grid cell by its kind and cursor state.
@@ -124,45 +126,34 @@ func (m Model) renderCell(row, col int) string {
 // cellStyle selects the style for a cell: cursor, error, formula, or literal.
 func (m Model) cellStyle(row, col int, value string) lipgloss.Style {
 	if row == m.row && col == m.col {
-		return cursorStyle
+		return dataStyle().Reverse(true)
 	}
 	if isErrorValue(displayText(value)) {
-		return errStyle
+		return dataStyle().Foreground(flagged)
 	}
 	if strings.HasPrefix(m.sourceAt(row, col), "=") {
-		return formulaStyle
+		return dataStyle().Foreground(tinted)
 	}
 	if m.state.View.HiddenRows[row+1] || m.state.View.HiddenCols[col+1] {
-		return hiddenSty // only reachable while revealing
+		return dataStyle().Faint(true) // only reachable while revealing
 	}
 	if m.headerRow(row) {
-		return headerRowSty
+		return dataStyle().Bold(true)
 	}
-	return dataStyle
+	return dataStyle()
 }
 
 // statusBar renders the mode hint and diagnostics count.
 func (m Model) statusBar() string {
-	line := m.status
+	line := string(printable(displayText(m.status)))
 	if n := len(m.state.Diagnostics); n > 0 {
-		line = errStyleInline(displayText(itoa(displayInt(n))+" diagnostic(s)")) + "  " + line
+		line = ink(flagged).Render(itoa(displayInt(n))+" diagnostic(s)") + "  " + line
 	}
-	return statusStyle.Render(line)
+	return ink(muted).MarginTop(1).Render(line)
 }
 
-// errStyleInline renders an inline error-colored fragment.
-func errStyleInline(s displayText) string {
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Render(string(s))
-}
-
-// clip trims a value to the cell width so the grid stays aligned.
-func clip(s displayText) string {
-	runes := []rune(s)
-	if len(runes) <= cellWidth {
-		return string(s)
-	}
-	return string(runes[:cellWidth-1]) + "…"
-}
+// clip trims a value to the display width of a cell, so the grid stays aligned.
+func clip(s displayText) string { return ansi.Truncate(string(printable(s)), cellWidth, "…") }
 
 // isErrorValue reports whether a cell value is a spreadsheet error value.
 func isErrorValue(value displayText) bool {

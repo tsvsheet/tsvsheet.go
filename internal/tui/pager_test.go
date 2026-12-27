@@ -2,6 +2,7 @@ package tui_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -284,4 +285,23 @@ func TestPagerStatusLineMatchesTheWebGolden(t *testing.T) {
 	const webGolden = "view-only — 60000 rows × 2 cols, 120000 cells, 60000 formulas " +
 		"(over the resident budget) · rows 1–40"
 	assert.Contains(t, p.View(), webGolden+" · q quits")
+}
+
+// TestPagerPrintsTextAsText proves that neither a cell nor an error acts on the terminal.
+func TestPagerPrintsTextAsText(t *testing.T) {
+	t.Parallel()
+
+	p := sized(t, pagerOver(t, "a\x1b[2J\tb\nc\td\n"), 4)
+	assert.NotContains(t, p.View(), "\x1b")
+	assert.Contains(t, p.View(), "a␛[2J")
+
+	refuse := func() error { return errors.New("bad \x1b[2J") }
+	limits := tsvsheet.DefaultLimits()
+	limits.ResidentCells = 1
+	src := []byte("a\nb\n")
+	source := tsvsheet.ByteSource{ReadAt: bytes.NewReader(src), Size: int64(len(src))}
+	_, windowed, err := tsvsheet.OpenSheet(source, limits)
+	require.NoError(t, err)
+	refused := sized(t, tui.NewPager(windowed, tsvsheet.ComputeOptions{At: time.Now()}, refuse), 4)
+	assert.Contains(t, refused.View(), "error: bad ␛[2J")
 }

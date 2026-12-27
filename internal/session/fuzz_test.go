@@ -20,7 +20,7 @@ func FuzzNew(f *testing.F) {
 	f.Add([]byte("a\tb\n=A1+1\t=sum(A1:B1)\n"))
 	f.Add([]byte("#. hidden\tB\n=sum(A1:DEJTLX1)\t#LIMIT!\n"))
 	f.Fuzz(func(t *testing.T, src []byte) {
-		s, err := session.NewEmbeddable(src, nil, "", tsvsheet.BrowserLimits(), nil)
+		s, err := session.New(src, limited(tsvsheet.BrowserLimits()))
 		if err != nil {
 			return
 		}

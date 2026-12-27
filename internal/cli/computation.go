@@ -7,7 +7,6 @@ import (
 	"github.com/tsvsheet/go-tsvsheet"
 	"github.com/urfave/cli/v3"
 
-	"github.com/tsvsheet/tsvsheet.go/internal/importer"
 	"github.com/tsvsheet/tsvsheet.go/internal/loader"
 )
 
@@ -16,8 +15,8 @@ import (
 type computation struct {
 	// fetcher gets the imports of a sheet. It is nil when imports are off.
 	fetcher tsvsheet.Fetcher
-	// cache is the cache of fetcher, which a frontend clears to fetch again.
-	cache        *importer.Cache
+	// clearImports drops what fetcher has cached. It is nil when imports are off.
+	clearImports func()
 	now          Clock
 	limits       tsvsheet.Limits
 	isUnconfined pathAccess
@@ -33,13 +32,13 @@ func (e Env) computing(n arity, run func(context.Context, *cli.Command, computat
 			return err
 		}
 		defer func() { _ = closeData() }()
-		fetcher, cache, err := resolveImport(c, base)
+		fetcher, clearImports, err := resolveImport(c, base)
 		if err != nil {
 			return err
 		}
 		return run(ctx, c, computation{
 			fetcher:      fetcher,
-			cache:        cache,
+			clearImports: clearImports,
 			now:          e.Now,
 			limits:       maxCellsLimits(c),
 			isUnconfined: pathAccess(c.Bool(flagAllowAnyPaths)),

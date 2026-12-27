@@ -7,6 +7,7 @@
 package session
 
 import (
+	"bytes"
 	"sync"
 	"time"
 
@@ -15,69 +16,72 @@ import (
 
 // Session is a mutable spreadsheet. Its methods are safe for concurrent use.
 type Session struct {
-	loader       tsvsheet.Loader
-	fetcher      tsvsheet.Fetcher
-	clearImports func()
 	view         tsvsheet.View
-	base         tsvsheet.Path
 	doc          tsvsheet.Document
 	computed     tsvsheet.Grid
 	diagnostics  []tsvsheet.Diagnostic
-	limits       tsvsheet.Limits
+	clean        []byte
+	stored       []byte
+	config       Config
+	computedWith tsvsheet.ComputeOptions
+	tick         int
 	mu           sync.Mutex
 	isDirty      bool
-	tick         int
 }
 
-// New parses spreadsheet source and computes it eagerly, with no sheet loader —
-// SHEET(...) cells resolve to #REF! — no import fetcher (every IMPORT* is
-// #IMPORT!), and the engine's generous DefaultLimits. It fails on a syntax
-// error; the resulting session is clean (not dirty).
-func New(src []byte) (*Session, error) {
-	return NewEmbeddable(src, nil, "", tsvsheet.DefaultLimits(), nil)
+// Config is what a session computes and saves its sheet with. Each field has a default.
+type Config struct {
+	// Now is the clock that each compute reads once. The default is the system clock.
+	Now func() time.Time
+	// ClearImports drops the cached imports, so that the next compute fetches them again.
+	// The default does nothing.
+	ClearImports func()
+	// Store is where Save writes the sheet. Without a store, Save fails.
+	Store Store
+	// Compute holds the loader, the base path, the fetcher and the limits of the sheet.
+	// The session sets the time and the tick itself. The default resolves no reference to
+	// another sheet and no import, and has the default limits of the engine.
+	Compute tsvsheet.ComputeOptions
 }
 
-// NewEmbeddable is New with an injected sheet loader, this sheet's own path (so
-// SHEET(...) cells embed other sheets resolved through loader), the resource
-// limits the session enforces on every compute and edit, and the import fetcher
-// content-typed IMPORT* cells fetch through (nil disables imports).
-func NewEmbeddable(
-	src []byte,
-	loader tsvsheet.Loader,
-	base tsvsheet.Path,
-	limits tsvsheet.Limits,
-	fetcher tsvsheet.Fetcher,
-) (*Session, error) {
-	// A Document, not a bare Sheet: it carries the file's physical lines, so the
-	// comments, shebang and `#.` view directives a grid drops survive an edit and
-	// are written back in place. The parse is bounded (spec 018): a document
-	// over the session's resident budget refuses instead of materializing —
-	// an editing session must never hold what its own limits forbid.
-	parsed, err := tsvsheet.ParseDocumentWith(src, withDefaults(limits))
+// withDefaults returns the configuration with each default filled in.
+func (c Config) withDefaults() Config {
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.ClearImports == nil {
+		c.ClearImports = func() {}
+	}
+	if c.Compute.Limits == (tsvsheet.Limits{}) {
+		c.Compute.Limits = tsvsheet.DefaultLimits()
+	}
+	return c
+}
+
+// New parses the source of a spreadsheet and computes it. It fails on a syntax error, and
+// on a document over the cell budget of the limits: an editing session holds only what its
+// own limits allow. A new session has no unsaved changes.
+func New(src []byte, config Config) (*Session, error) {
+	config = config.withDefaults()
+	// A Document, not a bare Sheet: it carries the physical lines of the file, so the
+	// comments, the shebang and the `#.` directives survive an edit.
+	doc, err := tsvsheet.ParseDocumentWith(src, config.Compute.Limits)
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{doc: parsed, loader: loader, base: base, limits: withDefaults(limits), fetcher: fetcher}
+	s := &Session{config: config, doc: doc, clean: doc.Text(), stored: bytes.Clone(src)}
 	s.recompute()
 	return s, nil
 }
 
-// withDefaults resolves the injected limits, falling the zero value (an
-// unspecified Limits) back to the engine's generous DefaultLimits so a session
-// does not enforce a degenerate zero grid dimension.
-func withDefaults(limits tsvsheet.Limits) tsvsheet.Limits {
-	if limits == (tsvsheet.Limits{}) {
-		return tsvsheet.DefaultLimits()
-	}
-	return limits
-}
-
-// recompute re-evaluates the current sheet and refreshes the read model. It uses
-// the injected loader (nil disables embedding), the session limits, and samples
-// the clock once.
+// recompute computes the current sheet and refreshes the read model. It reads the clock
+// once.
 func (s *Session) recompute() {
+	s.computedWith = s.config.Compute
+	s.computedWith.At = s.config.Now()
+	s.computedWith.Tick = tsvsheet.Tick(s.tick)
 	sheet := s.doc.Sheet()
-	s.computed = sheet.ComputeWith(s.computeOptions())
+	s.computed = sheet.ComputeWith(s.computedWith)
 	view, viewDiags := s.doc.View()
 	s.view = view
 	// The directive findings first, then the cell findings: a reader meets them
@@ -88,33 +92,28 @@ func (s *Session) recompute() {
 	s.tick++ // each pass advances the ordinal read by tick()/frame()
 }
 
-// computeOptions builds the compute options for this session: its loader, base
-// path, and resource limits, with the clock sampled at call time.
-func (s *Session) computeOptions() tsvsheet.ComputeOptions {
-	return tsvsheet.ComputeOptions{
-		At:      time.Now(),
-		Loader:  s.loader,
-		Base:    s.base,
-		Limits:  s.limits,
-		Fetcher: s.fetcher,
-		Tick:    tsvsheet.Tick(s.tick),
-	}
-}
-
-// SetCell edits one cell's source text (a literal or a formula) and recomputes.
-// A malformed formula is rejected and the sheet is left unchanged (atomic); on
-// success the session is marked dirty.
-func (s *Session) SetCell(at tsvsheet.Address, text string) error {
+// change replaces the document with an edited one, and recomputes. When edit fails, the
+// session stays as it was. The session has unsaved changes only while its text differs from
+// the loaded or saved text, so an edit without an effect leaves it clean.
+func (s *Session) change(edit func(tsvsheet.Document) (tsvsheet.Document, error)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	updated, err := s.doc.SetCell(at, text, s.limits)
+	edited, err := edit(s.doc)
 	if err != nil {
 		return err
 	}
-	s.doc = updated
-	s.isDirty = true
+	s.doc = edited
+	s.isDirty = !bytes.Equal(edited.Text(), s.clean)
 	s.recompute()
 	return nil
+}
+
+// SetCell edits one cell's source text (a literal or a formula) and recomputes. A malformed
+// formula is refused, and the sheet stays as it was.
+func (s *Session) SetCell(at tsvsheet.Address, text string) error {
+	return s.change(func(d tsvsheet.Document) (tsvsheet.Document, error) {
+		return d.SetCell(at, text, s.config.Compute.Limits)
+	})
 }
 
 // Recompute re-evaluates the sheet against the current clock without changing
@@ -127,37 +126,24 @@ func (s *Session) Recompute() State {
 	return s.state()
 }
 
-// OnRefresh registers the frontend's import-cache clear, which RefreshImports
-// invokes before recomputing so an explicit refresh drops cached fetches and
-// re-fetches. A nil clear (or none registered) makes RefreshImports a plain
-// recompute.
-func (s *Session) OnRefresh(clearFn func()) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.clearImports = clearFn
-}
-
-// RefreshImports drops any cached content-typed imports (via the
-// frontend-injected clear) and recomputes, returning the refreshed read model.
-// It is the explicit "refresh imports" action and is deliberately separate from
-// the clock auto-refresh: imports stay off the isnow ticker (ADR 0006 §6). It
-// is safe with no clear registered (a plain recompute) and when the sheet has no
-// imports. It does not affect the dirty flag.
+// RefreshImports drops the cached imports and recomputes, returning the refreshed read
+// model. It is the explicit "refresh imports" action and is separate from the clock
+// auto-refresh: imports stay off the isnow ticker (ADR 0006 §6). It does not affect the
+// unsaved changes.
 func (s *Session) RefreshImports() State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.clearImports != nil {
-		s.clearImports()
-	}
+	s.config.ClearImports()
 	s.recompute()
 	return s.state()
 }
 
-// Explain traces how the cell at addr was produced over the current sheet.
+// Explain traces how the cell at addr got its value. It computes with the same time, tick,
+// loader and fetcher as the current grid, so the two agree.
 func (s *Session) Explain(addr tsvsheet.Address) (tsvsheet.Trace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return tsvsheet.Explain(s.doc.Sheet(), addr)
+	return tsvsheet.ExplainWith(s.doc.Sheet(), addr, s.computedWith)
 }
 
 // References returns the cell at addr's precedents (the spans its formula reads)
@@ -176,15 +162,8 @@ func (s *Session) References(addr tsvsheet.Address) ([]tsvsheet.Span, []tsvsheet
 func (s *Session) Embedded(at tsvsheet.Address) (tsvsheet.Path, tsvsheet.Grid, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	path, grid, ok := s.doc.Sheet().EmbeddedGrid(at, s.computeOptions())
+	path, grid, ok := s.doc.Sheet().EmbeddedGrid(at, s.computedWith)
 	return path, grid, ok
-}
-
-// MarkSaved clears the dirty flag after a frontend persists the spreadsheet.
-func (s *Session) MarkSaved() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.isDirty = false
 }
 
 // Source returns the spreadsheet's cell source encoded as TSV for saving.

@@ -6,17 +6,16 @@
 package tui
 
 import (
+	"errors"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/tsvsheet/go-tsvsheet"
 
+	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 	"github.com/tsvsheet/tsvsheet.go/internal/refresh"
 	"github.com/tsvsheet/tsvsheet.go/internal/session"
 )
-
-// Saver persists the spreadsheet; injected so the model stays filesystem-free.
-type Saver func() error
 
 // mode is the model's current input mode.
 type mode int
@@ -26,28 +25,67 @@ const (
 	modeEdit             // editing the selected cell's source
 )
 
-// Model is the terminal spreadsheet, a tea.Model over a session.
-type Model struct {
-	session          *session.Session
-	save             Saver
-	refresh          refresh.Next
-	buffer           string
-	status           string
-	state            session.State
-	row              int
-	col              int
-	viewHeight       int // terminal height in rows (0 until the first resize)
-	top              int // index of the first grid row shown (vertical scroll)
-	mode             mode
-	isRevealing      isRevealing
-	isConfirmingQuit bool
-	isQuitting       bool
+// pending is what the last key asked the user to confirm. The same key again confirms it,
+// and any other key drops it.
+type pending int
+
+const (
+	pendingNothing   pending = iota
+	pendingQuit              // quit without saving
+	pendingOverwrite         // save over the changes of another program
+)
+
+// saveMode is the mode of a save after this question.
+func (p pending) saveMode() session.SaveMode {
+	switch p {
+	case pendingOverwrite:
+		return session.SaveForced
+	case pendingNothing, pendingQuit:
+	}
+	return session.SaveChecked
 }
 
-// New builds a model over a session, its saver, and an auto-refresh cadence
-// (nil disables the tick), taking an initial snapshot.
-func New(s *session.Session, save Saver, next refresh.Next) Model {
-	return Model{session: s, save: save, refresh: next, state: s.Snapshot(), status: helpNav}
+// isQuit reports whether the key that quits confirms this question.
+func (p pending) isQuit() bool {
+	switch p {
+	case pendingQuit:
+		return true
+	case pendingNothing, pendingOverwrite:
+	}
+	return false
+}
+
+// Model is the terminal spreadsheet, a tea.Model over a session.
+type Model struct {
+	session     *session.Session
+	now         func() time.Time
+	refresh     refresh.Next
+	buffer      string
+	status      string
+	state       session.State
+	row         int
+	col         int
+	viewHeight  int          // terminal height in rows (0 until the first resize)
+	viewWidth   int          // terminal width in columns (0 until the first resize)
+	top         scrollOffset // how many visible rows are scrolled off the top
+	left        scrollOffset // how many visible columns are scrolled off the left
+	mode        mode
+	pending     pending
+	isRevealing isRevealing
+	isQuitting  bool
+}
+
+// New builds a model over a session, an auto-refresh cadence (nil disables the tick), and
+// the clock that the cadence counts from. It takes an initial snapshot.
+func New(s *session.Session, next refresh.Next, now func() time.Time) Model {
+	return Model{session: s, refresh: next, now: now, status: helpNav}.withState(s.Snapshot())
+}
+
+// withState returns the model over a new read model, with the cursor on a cell that the
+// grid shows.
+func (m Model) withState(state session.State) Model {
+	m.state = state
+	return m.settled()
 }
 
 // tickMsg fires when the auto-refresh cadence is due.
@@ -59,7 +97,7 @@ func (m Model) tick() tea.Cmd {
 	if m.refresh == nil {
 		return nil
 	}
-	d := m.refresh(time.Now())
+	d := m.refresh(m.now())
 	if d <= 0 {
 		return nil
 	}
@@ -94,12 +132,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tickMsg:
 		if m.mode == modeNav {
-			m.state = m.session.Recompute()
+			m = m.withState(m.session.Recompute())
 		}
 		return m, m.tick()
 	case tea.WindowSizeMsg:
-		m.viewHeight = msg.Height
-		return m.scrollToCursor(), nil
+		m.viewHeight, m.viewWidth = msg.Height, msg.Width
+		return m.settled(), nil
 	case tea.KeyMsg:
 		if m.mode == modeEdit {
 			return m.keyEdit(msg)
@@ -109,26 +147,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// fillFrom copies the neighboring cell at (row, col) into the selection with
-// fill semantics — ctrl+d fills from above, ctrl+r from the left, Excel's
-// single-cell Ctrl+D/Ctrl+R. A selection with no such neighbor (top row, first
-// column) is a no-op, as in Excel.
-func (m Model) fillFrom(row, col int) Model {
-	if row < 0 || col < 0 {
+// edited applies a structural edit at the selection. It reports the edit, or why the
+// session refused it.
+func (m Model) edited(edit func(tsvsheet.Address) error, status string) Model {
+	if err := edit(tsvsheet.Address{Row: m.row, Col: m.col}); err != nil {
+		m.status = err.Error()
 		return m
 	}
-	at := tsvsheet.Address{Row: m.row, Col: m.col}
-	m.session.Fill(tsvsheet.Address{Row: row, Col: col}, tsvsheet.Span{From: at, To: at})
-	m.state, m.status, m.isConfirmingQuit = m.session.Snapshot(), "Filled.", false
-	return m
-}
-
-// duplicate applies a session row/column duplication at the selection and
-// reports it.
-func (m Model) duplicate(op func(tsvsheet.Address), status string) Model {
-	op(tsvsheet.Address{Row: m.row, Col: m.col})
-	m.state, m.status, m.isConfirmingQuit = m.session.Snapshot(), status, false
-	return m
+	m.status = status
+	return m.withState(m.session.Snapshot())
 }
 
 // toggleReveal shows or re-hides what the sheet's `#.hide` directives declare.
@@ -141,9 +168,8 @@ func (m Model) toggleReveal() Model {
 		return m
 	}
 	m.isRevealing = !m.isRevealing
-	m.row, m.col = m.onVisibleRow(m.row), m.onVisibleCol(m.col)
 	m.status = revealStatus(m.isRevealing)
-	return m
+	return m.settled()
 }
 
 // revealStatus names the state the toggle just moved to.
@@ -158,25 +184,28 @@ func revealStatus(isOn isRevealing) string {
 // next pass re-fetches. Bound to R in navigation mode; deliberately separate
 // from the auto-refresh tick — imports never ride it (ADR 0006 §6).
 func (m Model) refreshImports() Model {
-	m.state, m.status, m.isConfirmingQuit = m.session.RefreshImports(), "Imports refreshed.", false
-	return m
+	m.status = "Imports refreshed."
+	return m.withState(m.session.RefreshImports())
 }
 
-// doSave persists the spreadsheet, reporting the outcome.
-func (m Model) doSave() Model {
-	if err := m.save(); err != nil {
+// overwriteHint tells the user what the key that saves does after a conflict.
+const overwriteHint = "Another program changed the file. Press ctrl+s again to replace its changes."
+
+// saved writes the spreadsheet to its file, and reports the outcome. When another program
+// changed the file, the same key again replaces those changes.
+func (m Model) saved(confirming pending) Model {
+	err := m.session.Save(confirming.saveMode())
+	switch {
+	case errors.Is(err, constants.ErrSaveConflict):
+		m.pending, m.status = pendingOverwrite, overwriteHint
+		return m
+	case err != nil:
 		m.status = err.Error()
 		return m
+	default:
+		m.status = "Saved."
+		return m.withState(m.session.Snapshot())
 	}
-	m.session.MarkSaved()
-	m.state, m.status, m.isConfirmingQuit = m.session.Snapshot(), "Saved.", false
-	return m
-}
-
-// refreshedNav re-snapshots the session and returns to navigation mode.
-func (m Model) refreshedNav() Model {
-	m.state, m.mode, m.status, m.isConfirmingQuit = m.session.Snapshot(), modeNav, helpNav, false
-	return m
 }
 
 // editBuffer applies a printable key or backspace to an edit buffer.
@@ -209,20 +238,4 @@ func trimLastRune(s editText) editText {
 		return s
 	}
 	return editText(runes[:len(runes)-1])
-}
-
-// clampDown decrements toward zero.
-func clampDown(v cursorPos) cursorPos {
-	if v <= 0 {
-		return 0
-	}
-	return v - 1
-}
-
-// clampUp increments toward the maximum.
-func clampUp(v, limit cursorPos) cursorPos {
-	if v >= limit {
-		return limit
-	}
-	return v + 1
 }
