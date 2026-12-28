@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tsvsheet/go-tsvsheet"
@@ -59,8 +60,41 @@ func TestGutterStyle_MarksTheOneThingATerminalCannotShowByPosition(t *testing.T)
 
 	m, _ := modelOf(t, "#.freeze\trows(count(1))\na\nb\n")
 
-	assert.NotEqual(t, m.gutterStyle(1).Render("2"), m.gutterStyle(0).Render("1"),
-		"a frozen row's number is styled differently from an ordinary one")
+	assert.Equal(t, accent, m.gutterStyle(0).GetForeground(), "a frozen row's number stands out")
+	assert.Equal(t, muted, m.gutterStyle(1).GetForeground(), "an ordinary one does not")
+}
+
+// TestCellStyle_TellsEachKindOfCell draws one cell of each kind, and one that is
+// two: the cursor wins, then the error, the formula, the hidden cell and the
+// header.
+func TestCellStyle_TellsEachKindOfCell(t *testing.T) {
+	t.Parallel()
+
+	m, _ := modelOf(
+		t,
+		"#.header\trows(count(1))\n#.hide\trows(range(2:2))\n#.hide\tcols(range(C:C))\nh\ti\tj\nx\ty\tz\na\t=A1\t=1/0\nb\tc\td\n",
+	)
+	require.Empty(t, m.state.Diagnostics)
+	style := func(row, col int) lipgloss.Style { return m.cellStyle(row, col, m.computedAt(row, col)) }
+
+	assert.True(t, style(0, 0).GetReverse(), "the cursor")
+	assert.Equal(t, dataStyle().Bold(true), style(0, 1), "a header")
+	assert.Equal(t, dataStyle().Faint(true), style(1, 0), "a cell of a hidden row")
+	assert.Equal(t, dataStyle().Faint(true), style(3, 2), "a cell of a hidden column")
+	assert.Equal(t, dataStyle().Foreground(tinted), style(2, 1), "a formula")
+	assert.Equal(t, dataStyle().Foreground(flagged), style(2, 2), "an error of a formula in a hidden column")
+	assert.Equal(t, dataStyle(), style(3, 0), "a value below the cursor")
+	assert.Equal(t, dataStyle(), style(3, 1), "a value")
+}
+
+// TestView_FillsTheTerminal proves that chromeLines counts every line that is not
+// a row: a sheet longer than the terminal takes all of it and no more.
+func TestView_FillsTheTerminal(t *testing.T) {
+	t.Parallel()
+
+	m := resized(t, tallSheet(t, 50), 80, 20)
+	assert.Equal(t, 20, lipgloss.Height(m.View()))
+	assert.NotContains(t, m.View(), "diagnostic", "a sheet without findings shows no count")
 }
 
 // TestIsErrorValue_KnowsEachErrorOfTheEngine proves that each error value is drawn as an

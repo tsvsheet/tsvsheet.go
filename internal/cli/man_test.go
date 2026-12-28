@@ -27,6 +27,22 @@ func TestCLI_Man(t *testing.T) {
 	for _, sub := range []string{cmdRender, cmdParse, cmdFromJSON, cmdCheck, cmdExplain, cmdEval, cmdServe, cmdTUI, cmdComplete, cmdMan} {
 		assert.Contains(t, out, ".SS \""+sub+"\"\n.B tsv "+sub)
 	}
+	assert.Contains(t, out, ".B tsv "+cmdRender+"\n[\\fIoptions\\fR] [sheet]\n")
+	assert.Contains(t, out, ".B tsv "+cmdComplete+"\n[\\fIoptions\\fR] <shell>\n")
+	assert.Contains(t, out, ".B tsv "+cmdMan+"\n[\\fIoptions\\fR]\n", "a command without arguments shows none")
+}
+
+// TestManPage_Bare proves that a command without arguments, flags and
+// subcommands gets no empty section, and that its version is in the title.
+func TestManPage_Bare(t *testing.T) {
+	t.Parallel()
+
+	page := manPage(&cli.Command{Name: "app", Version: "v9.9.9"})
+	assert.Contains(t, page, `.TH APP 1 "" "app v9.9.9" "User Commands"`)
+	assert.Contains(t, manPage(&cli.Command{Name: "app"}), `.TH APP 1 "" "app" "User Commands"`)
+	for _, section := range []string{".br", ".SH GLOBAL OPTIONS", ".SH COMMANDS"} {
+		assert.NotContains(t, page, section)
+	}
 }
 
 // TestCLI_Man_Formatting pins the formatting contract details: flags are .TP

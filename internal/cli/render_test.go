@@ -243,7 +243,7 @@ func TestRender_CellRefusesBadReferences(t *testing.T) {
 	t.Parallel()
 
 	path := writeTemp(t, "small.tsvt", "1\t2\n")
-	for name, ref := range map[string]cellRef{"malformed": "nope!", "past the grid": "Z99"} {
+	for name, ref := range map[string]cellRef{"malformed": "nope!", "past the grid": "Z99", "the next row": "A2", "the next column": "C1"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			out := &bytes.Buffer{}

@@ -55,12 +55,3 @@ func normalizeContentType(resp *http.Response) (tsvsheet.MediaType, error) {
 	}
 	return tsvsheet.MediaType(base), nil
 }
-
-// closeBody closes a response body when the response is present — the redirect
-// refusal path returns a non-nil response whose body the caller still owns,
-// while a transport error returns none.
-func closeBody(resp *http.Response) {
-	if resp != nil {
-		_ = resp.Body.Close()
-	}
-}

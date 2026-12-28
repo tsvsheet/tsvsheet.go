@@ -25,8 +25,8 @@ import (
 // ByteSize is a byte count — the maximum import body the Fetcher will read.
 type ByteSize int64
 
-// maxRedirects caps the redirect hops a single Fetch will follow before
-// refusing; every hop is re-validated regardless (ADR 0006 §7).
+// maxRedirects caps the requests of a single Fetch: the redirect that would
+// need one more is refused. Every hop is re-validated regardless (ADR 0006 §7).
 const maxRedirects = 5
 
 // Config is the injected Fetcher configuration (dependency injection — no
@@ -85,8 +85,7 @@ func (f Fetcher) Fetch(url tsvsheet.ImportURL, accept tsvsheet.MediaType) (tsvsh
 		return tsvsheet.FetchResult{}, err
 	}
 	resp, err := f.client.Do(req)
-	if err != nil {
-		closeBody(resp)
+	if err != nil { // the client has closed the body, also of a refused redirect
 		return tsvsheet.FetchResult{}, constants.ErrImportFetch.With(err)
 	}
 	defer func() { _ = resp.Body.Close() }()

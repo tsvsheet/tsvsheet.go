@@ -243,6 +243,8 @@ func TestHelpers(t *testing.T) {
 	assert.Equal(t, "abcdefg…", clip("abcdefghij"))
 	assert.Empty(t, cellAt([][]string{{"a"}}, 5, 0)) // row out of bounds
 	assert.Empty(t, cellAt([][]string{{"a"}}, 0, 5)) // col out of bounds
+	assert.Empty(t, cellAt([][]string{{"a"}}, 1, 0)) // the row after the last
+	assert.Empty(t, cellAt([][]string{{"a"}}, 0, 1)) // the column after the last
 	assert.Equal(t, "a", cellAt([][]string{{"a"}}, 0, 0))
 }
 

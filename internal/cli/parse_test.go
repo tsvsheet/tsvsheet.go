@@ -126,6 +126,13 @@ func TestRunFromJSON_RefusesOverBudgetGrids(t *testing.T) {
 	require.ErrorIs(t, err, tsvsheet.ErrDocTooLarge)
 	assert.Contains(t, err.Error(), "--max-cells")
 
+	tight.ResidentCells = 4
+	require.NoError(
+		t,
+		runFromJSON(Streams{Out: &bytes.Buffer{}}, sourcePath(path), tight),
+		"the budget itself is allowed",
+	)
+
 	out := &bytes.Buffer{}
 	require.NoError(t, runFromJSON(Streams{Out: out}, sourcePath(path), tsvsheet.DefaultLimits()))
 	assert.Equal(t, "a\tb\nc\td\n", out.String())

@@ -4,6 +4,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,6 +181,26 @@ func TestFetch_TooManyRedirects(t *testing.T) {
 		http.Redirect(w, r, "/again", http.StatusFound) // loops on the allowed host
 	})
 	_, err := f.Fetch(tsvsheet.ImportURL(srv.URL+"/start"), cellMedia)
+	assert.ErrorIs(t, err, constants.ErrImportRedirect)
+}
+
+// TestFetch_FollowsRedirectsUpToTheLimit proves that a chain of maxRedirects
+// requests arrives, and that one more redirect does not.
+func TestFetch_FollowsRedirectsUpToTheLimit(t *testing.T) {
+	t.Parallel()
+
+	f, srv := tlsFetcher(t, func(w http.ResponseWriter, r *http.Request) {
+		left, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		if left > 1 {
+			http.Redirect(w, r, "/"+strconv.Itoa(left-1), http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", string(cellMedia))
+	})
+	_, err := f.Fetch(tsvsheet.ImportURL(srv.URL+"/5"), cellMedia)
+	require.NoError(t, err)
+
+	_, err = f.Fetch(tsvsheet.ImportURL(srv.URL+"/6"), cellMedia)
 	assert.ErrorIs(t, err, constants.ErrImportRedirect)
 }
 

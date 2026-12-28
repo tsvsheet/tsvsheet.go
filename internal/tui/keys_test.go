@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tsvsheet/go-tsvsheet"
 )
 
 func TestNavigation(t *testing.T) {
@@ -90,9 +92,11 @@ func TestEditCell_FormulaSyntaxErrorStaysEditing(t *testing.T) {
 	m := newModel(t)
 	m = press(t, m, "enter")
 	m.buffer = "=sum(" // a malformed formula
+	refusal := newModel(t).session.SetCell(tsvsheet.Address{}, m.buffer)
+	require.Error(t, refusal)
 	m = press(t, m, "enter")
 	assert.Equal(t, modeEdit, m.mode) // stays so the buffer is not lost
-	assert.NotEmpty(t, m.status)
+	assert.Equal(t, refusal.Error(), m.status)
 }
 
 func TestEditBuffer_UnhandledAndEmptyBackspace(t *testing.T) {

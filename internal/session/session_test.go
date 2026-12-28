@@ -144,6 +144,7 @@ func TestEmbedded_ReturnsSubSheetOrNotOK(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, tsvsheet.Path("c"), path)
 	assert.Equal(t, "9", grid[0][0])
+	assert.NotEmpty(t, s.Snapshot().Computed, "the answer releases the session")
 
 	// A non-embed session returns ok=false.
 	_, _, ok = newSession(t).Embedded(tsvsheet.Address{Row: 0, Col: 0})
@@ -310,4 +311,13 @@ func TestExplain_AgreesWithTheGrid(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, value, trace.Value)
 	}
+}
+
+// TestRefreshImports_ReleasesTheSession proves that a refresh leaves the session
+// free for the next request.
+func TestRefreshImports_ReleasesTheSession(t *testing.T) {
+	t.Parallel()
+
+	s := newSession(t)
+	assert.Equal(t, s.RefreshImports(), s.RefreshImports())
 }

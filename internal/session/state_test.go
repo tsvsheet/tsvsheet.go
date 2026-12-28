@@ -83,6 +83,7 @@ func TestIsVolatileAndRecompute(t *testing.T) {
 	v, err := session.New([]byte("=volatile(now())\n"), session.Config{})
 	require.NoError(t, err)
 	assert.True(t, v.IsVolatile())
+	assert.True(t, v.IsVolatile(), "the first answer releases the session")
 
 	// Recompute refreshes the read model without dirtying it.
 	state := newSession(t).Recompute()

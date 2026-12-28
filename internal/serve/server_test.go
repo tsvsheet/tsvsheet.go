@@ -108,6 +108,38 @@ func TestSetCell_BadBody(t *testing.T) {
 	srv, _ := testServer(t)
 	rec := do(t, srv, http.MethodPut, "/api/cell", `not json`)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assertUntouched(t, srv)
+}
+
+// TestSetCell_BodyOverTheLimit proves that a request may be as long as the limit
+// and not longer.
+func TestSetCell_BodyOverTheLimit(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := testServer(t)
+	body := func(size int) string {
+		const edit = `{"row":0,"col":0,"text":"x"}`
+		return strings.Repeat(" ", size-len(edit)) + edit
+	}
+	rec := do(t, srv, http.MethodPut, "/api/cell", body(32<<20+1))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assertUntouched(t, srv)
+
+	rec = do(t, srv, http.MethodPut, "/api/cell", body(32<<20))
+	assert.Equal(t, http.StatusOK, rec.Code)
+}
+
+// assertUntouched proves that a refused request edited nothing. A request that
+// was refused and still carried out would clear the first cell.
+func assertUntouched(t *testing.T, srv Server) {
+	t.Helper()
+	rec := do(t, srv, http.MethodGet, "/api/state", "")
+	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+
+	var state session.State
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &state))
+	assert.Equal(t, "name", state.Computed[0][0])
+	assert.False(t, state.IsDirty)
 }
 
 func TestSave_OK(t *testing.T) {

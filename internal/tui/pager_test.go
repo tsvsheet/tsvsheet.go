@@ -85,13 +85,37 @@ func TestPagerRendersComputedWindowsAndScrollsClamped(t *testing.T) {
 	assert.Contains(t, p.View(), "rows 4–5", "end clamps to the last full window")
 	p = press(t, p, "down")
 	assert.Contains(t, p.View(), "rows 4–5", "scrolling past the end holds")
+	p = press(t, p, "up")
+	assert.Contains(t, p.View(), "rows 3–4")
 	p = press(t, p, "home")
+	assert.Contains(t, p.View(), "rows 1–2")
 	p = press(t, p, "up")
 	assert.Contains(t, p.View(), "rows 1–2", "scrolling above the top holds")
 	p = press(t, p, "pgdown")
 	assert.Contains(t, p.View(), "rows 3–4")
 	p = press(t, p, "pgup")
 	assert.Contains(t, p.View(), "rows 1–2")
+}
+
+// TestPagerDrawsTheWholeFrame pins the frame: each row's own number, columns as
+// wide as their widest cell, and nothing for a column that is empty. A sheet
+// shorter than the terminal starts at its first row.
+func TestPagerDrawsTheWholeFrame(t *testing.T) {
+	t.Parallel()
+
+	const status = "view-only — 2 rows × 4 cols, 8 cells, 0 formulas (over the resident budget) · rows 1–2 · q quits"
+	p := sized(t, pagerOver(t, "a\tbb\t\tc\nddd\te\t\tf\n"), 10)
+	assert.Equal(t, "       1  a   bb  c\n       2  ddd e   f\n\n"+status, p.View())
+}
+
+// TestPagerShowsARowInTheSmallestTerminal covers a terminal with no line left for
+// the grid.
+func TestPagerShowsARowInTheSmallestTerminal(t *testing.T) {
+	t.Parallel()
+
+	for _, height := range []int{1, 2, 3} {
+		assert.Contains(t, sized(t, pagerOver(t, "a\nb\n"), height).View(), "rows 1–1", "height %d", height)
+	}
 }
 
 // TestPagerQuitKeysEndTheProgram pins each quit chord and the blank final

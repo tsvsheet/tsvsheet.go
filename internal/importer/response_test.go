@@ -3,6 +3,7 @@ package importer
 import (
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -68,4 +69,46 @@ func TestReadCapped_ReadError(t *testing.T) {
 	_, err := f.readCapped(errReader{})
 	assert.ErrorIs(t, err, constants.ErrImportRead)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+// closing is a transport that answers with a status, and records whether the
+// body was closed.
+type closing struct {
+	io.Reader
+	isClosed *bool
+	status   int
+}
+
+func (c closing) Close() error {
+	*c.isClosed = true
+	return nil
+}
+
+func (c closing) RoundTrip(req *http.Request) (*http.Response, error) {
+	header := http.Header{"Content-Type": {string(cellMedia)}, "Location": {"https://elsewhere.test/"}}
+	return &http.Response{StatusCode: c.status, Header: header, Body: c, Request: req}, nil
+}
+
+// TestFetch_ClosesTheBody covers each way out of a fetch that has a response: a
+// result, a status that is refused, and a redirect that is. A body left open
+// holds its connection for the life of the program.
+func TestFetch_ClosesTheBody(t *testing.T) {
+	t.Parallel()
+
+	for status, want := range map[int]error{
+		http.StatusOK:              nil,
+		http.StatusMultipleChoices: constants.ErrImportStatus,
+		http.StatusNotFound:        constants.ErrImportStatus,
+		http.StatusFound:           constants.ErrImportRedirect,
+	} {
+		isClosed := false
+		transport := closing{Reader: strings.NewReader("1"), isClosed: &isClosed, status: status}
+		f := New(
+			Config{Client: &http.Client{Transport: transport}, AllowedHosts: []HostPattern{"here.test"}, MaxBytes: 16},
+		)
+
+		_, err := f.Fetch("https://here.test/", cellMedia)
+		require.ErrorIs(t, err, want, "status %d", status)
+		assert.True(t, isClosed, "status %d leaves the body open", status)
+	}
 }
