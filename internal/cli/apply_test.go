@@ -265,10 +265,11 @@ func TestRunApply_PreservesTheSheetFileMode(t *testing.T) {
 func TestRunApply_SaveFailureLeavesTheSheetIntact(t *testing.T) {
 	t.Parallel()
 
-	sheet := writeSheet(t, "1\t2\n")
+	// The name is valid, but no longer name is, so the staging file cannot be created. A
+	// read-only directory would not stop root.
+	sheet := filepath.Join(t.TempDir(), strings.Repeat("s", 250)+".tsvt")
+	require.NoError(t, os.WriteFile(sheet, []byte("1\t2\n"), 0o600))
 	edits := writeEdits(t, "setCell\tB1\t9\n")
-	require.NoError(t, os.Chmod(filepath.Dir(sheet), 0o500))
-	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(sheet), 0o700) })
 	streams, out, _ := streamsWith("")
 	err := runApply(streams, sourcePath(sheet), sourcePath(edits), tsvsheet.DefaultLimits(), applyWrite)
 	require.ErrorIs(t, err, tsvsheet.ErrWriteFile)

@@ -2,12 +2,9 @@ package cli
 
 import (
 	"context"
-	"path/filepath"
 
 	"github.com/tsvsheet/go-tsvsheet"
 	"github.com/urfave/cli/v3"
-
-	"github.com/tsvsheet/tsvsheet.go/internal/loader"
 )
 
 // computation is what a command computes a sheet with: the flags that each computing
@@ -53,9 +50,7 @@ func (x computation) options(source sourcePath) tsvsheet.ComputeOptions {
 	if source.isStdin() {
 		return opts
 	}
-	path := filepath.Clean(string(source))
-	opts.Loader = sheetLoader(loader.Dir(filepath.Dir(path)), x.isUnconfined, x.limits)
-	opts.Base = tsvsheet.Path(filepath.Base(path))
+	opts.Loader, opts.Base = references(source, x.isUnconfined, x.limits)
 	return opts
 }
 

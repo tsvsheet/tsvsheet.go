@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"path/filepath"
+
 	"github.com/tsvsheet/go-tsvsheet"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/loader"
@@ -18,13 +20,15 @@ const (
 	usageAllowAnyPaths = `Allow sheet references (SHEET(…), "file"!A1) to reach any path — absolute or outside the sheet's directory; the default confines them to it`
 )
 
-// sheetLoader builds the loader for a sheet rooted at dir: confined to dir via
-// os.Root by default, or reading any path when isUnconfined is set.
-// Loads are bounded by limits (spec 018) — a referenced sheet pays the same
-// budget as the sheet that names it.
-func sheetLoader(dir loader.Dir, isUnconfined pathAccess, limits tsvsheet.Limits) tsvsheet.Loader {
+// references returns the loader for the references of the sheet file at path, and the base
+// that they resolve from. By default the loader is confined to the directory of the sheet,
+// and the base is relative to it. When isUnconfined is set the loader reads any path, and
+// the base is the path itself. Loads are bounded by limits (spec 018) — a referenced sheet
+// pays the same budget as the sheet that names it.
+func references(path sourcePath, isUnconfined pathAccess, limits tsvsheet.Limits) (tsvsheet.Loader, tsvsheet.Path) {
+	clean := filepath.Clean(string(path))
 	if isUnconfined {
-		return loader.Unconfined(dir, limits)
+		return loader.Unconfined(limits), tsvsheet.Path(clean)
 	}
-	return loader.FS(dir, limits)
+	return loader.FS(loader.Dir(filepath.Dir(clean)), limits), tsvsheet.Path(filepath.Base(clean))
 }

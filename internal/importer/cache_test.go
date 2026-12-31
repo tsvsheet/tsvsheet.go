@@ -1,7 +1,9 @@
 package importer
 
 import (
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -83,4 +85,44 @@ func TestCache_ConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+// gatedFetcher holds its first fetch until release is closed, and numbers its answers.
+type gatedFetcher struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int64
+}
+
+func (g *gatedFetcher) Fetch(tsvsheet.ImportURL, tsvsheet.MediaType) (tsvsheet.FetchResult, error) {
+	n := g.calls.Add(1)
+	if n == 1 {
+		close(g.started)
+		<-g.release
+	}
+	return tsvsheet.FetchResult{ContentType: cellMedia, Body: []byte(strconv.FormatInt(n, 10))}, nil
+}
+
+// TestCache_ClearDuringAFetch proves that a refresh also drops what is still on its way:
+// the answer of a fetch from before the refresh is not kept after it.
+func TestCache_ClearDuringAFetch(t *testing.T) {
+	t.Parallel()
+
+	inner := &gatedFetcher{started: make(chan struct{}), release: make(chan struct{})}
+	c := NewCache(inner)
+	before := make(chan string, 1)
+	go func() {
+		res, _ := c.Fetch("https://x/a", cellMedia)
+		before <- string(res.Body)
+	}()
+	<-inner.started
+	c.Clear()
+	close(inner.release)
+	assert.Equal(t, "1", <-before, "the fetch itself still answers its caller")
+
+	for range 2 {
+		res, err := c.Fetch("https://x/a", cellMedia)
+		require.NoError(t, err)
+		assert.Equal(t, "2", string(res.Body), "fetched once after the refresh, then cached")
+	}
 }

@@ -14,6 +14,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/tsvsheet/go-tsvsheet"
@@ -29,9 +30,9 @@ type ByteSize int64
 const maxRedirects = 5
 
 // Config is the injected Fetcher configuration (dependency injection — no
-// globals, no package state). A nil Client is replaced with a default one; the
-// Fetcher always installs its own CheckRedirect so every redirect hop is
-// re-validated against this same allowlist.
+// globals, no package state). A nil Client means a default one. The Fetcher uses a
+// copy of Client with its own CheckRedirect, so every redirect hop is re-validated
+// against this same allowlist, and the caller's client stays as it is.
 type Config struct {
 	Client       *http.Client
 	Base         DataBase
@@ -42,8 +43,8 @@ type Config struct {
 
 // Fetcher is the concrete tsvsheet.Fetcher. Its methods take value receivers and
 // New returns it by value: the struct is effectively immutable after
-// construction (the embedded *http.Client is the only reference type, and it is
-// never reassigned), so no pointer is required.
+// construction (its client and its allowlist are its own copies, and nothing
+// changes them), so no pointer is required.
 type Fetcher struct {
 	client   *http.Client
 	base     DataBase
@@ -54,17 +55,18 @@ type Fetcher struct {
 
 // New builds a Fetcher from cfg. A nil cfg.Client becomes a default
 // &http.Client{} with NO client-level timeout — the per-request context
-// deadline (cfg.Timeout) bounds the whole exchange instead. Either way the
-// client's CheckRedirect is replaced so every redirect hop is re-validated.
+// deadline (cfg.Timeout) bounds the whole exchange instead. Either way the Fetcher
+// has a client of its own. Changing the caller's client would let the last Fetcher
+// built from it decide the redirects of all the others.
 func New(cfg Config) Fetcher {
-	client := cfg.Client
-	if client == nil {
-		client = &http.Client{}
+	client := http.Client{}
+	if cfg.Client != nil {
+		client = *cfg.Client
 	}
 	f := Fetcher{
-		client:   client,
+		client:   &client,
 		base:     cfg.Base,
-		allowed:  cfg.AllowedHosts,
+		allowed:  slices.Clone(cfg.AllowedHosts),
 		timeout:  cfg.Timeout,
 		maxBytes: cfg.MaxBytes,
 	}
@@ -90,9 +92,9 @@ func (f Fetcher) Fetch(url tsvsheet.ImportURL, accept tsvsheet.MediaType) (tsvsh
 	defer func() { _ = resp.Body.Close() }()
 	res, err := f.result(resp)
 	// The engine passed a source, not a URL: a relative one was resolved here,
-	// against a base the engine never sees. Report where it actually went so
-	// EXPLAIN can show it.
-	res.URL = tsvsheet.ImportURL(req.URL.String())
+	// against a base the engine never sees, and a redirect may have led on from
+	// there. Report where the fetch actually ended so EXPLAIN can show it.
+	res.URL = tsvsheet.ImportURL(resp.Request.URL.String())
 	return res, err
 }
 

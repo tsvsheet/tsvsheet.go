@@ -18,16 +18,13 @@ type BaseURL string
 // HostPort is the address a data server this process started is listening on.
 type HostPort string
 
-// basePath is a data base's URL path, normalized to a trailing-slashed prefix
-// that a resolved reference must stay under.
-type basePath string
-
 // DataBase is the operator-named base that a relative import reference resolves
 // against — the `--data` value. The zero DataBase configures no base, so every
 // relative reference is ErrImportNoBase.
 type DataBase struct {
-	url  *url.URL
-	root basePath
+	// url is the base itself. Its path ends in a slash, and is the prefix that a
+	// resolved reference must stay under.
+	url *url.URL
 }
 
 // NewDataBase validates an operator-supplied base URL. Its scheme must be
@@ -36,7 +33,8 @@ type DataBase struct {
 // the command line: a base fetched in cleartext would put the values a sheet
 // computes from on the wire, readable and rewritable in transit. The path is
 // normalized to a trailing slash so a relative reference resolves *under* the
-// base rather than beside it.
+// base rather than beside it. A URL without a host is refused here, at startup,
+// because no reference could ever be fetched from it.
 func NewDataBase(raw BaseURL) (DataBase, error) {
 	parsed, err := url.Parse(string(raw))
 	if err != nil {
@@ -45,28 +43,24 @@ func NewDataBase(raw BaseURL) (DataBase, error) {
 	if !schemeAllowed(urlScheme(parsed.Scheme), Host(parsed.Hostname())) {
 		return DataBase{}, constants.ErrImportScheme
 	}
-	root := basePrefix(basePath(parsed.Path))
-	parsed.Path = string(root)
-	return DataBase{url: parsed, root: root}, nil
+	if parsed.Hostname() == "" {
+		return DataBase{}, constants.ErrImportURL.With(nil, "missing", "host")
+	}
+	return DataBase{url: underSlash(parsed)}, nil
 }
 
-// basePrefix normalizes a base path to a cleaned, trailing-slashed prefix, so
-// containment cannot be satisfied by a sibling whose name merely starts the
-// same way ("/teamster/x" is not under "/team/").
-func basePrefix(p basePath) basePath {
-	cleaned := basePath(path.Clean("/" + string(p)))
-	if cleaned == "/" {
-		return "/"
-	}
-	return cleaned + "/"
-}
+// underSlash returns u with its path cleaned and ending in a slash, so containment
+// cannot be satisfied by a sibling whose name merely starts the same way
+// ("/teamster/x" is not under "/team/"). The escapes of the path stay as written:
+// "/a%2Fb" names one directory, and "/a/b" names another.
+func underSlash(u *url.URL) *url.URL { return u.JoinPath("/") }
 
 // LoopbackBase builds a base for a data server this process just started at
 // hostport. The URL is constructed rather than parsed: a base we built
 // ourselves cannot be malformed, and an error branch nobody can reach is worse
 // than no branch at all.
 func LoopbackBase(hostport HostPort) DataBase {
-	return DataBase{url: &url.URL{Scheme: "http", Host: string(hostport), Path: "/"}, root: "/"}
+	return DataBase{url: &url.URL{Scheme: "http", Host: string(hostport), Path: "/"}}
 }
 
 // Configured reports whether a base was supplied. A zero DataBase refuses
@@ -81,10 +75,19 @@ func (b DataBase) resolve(ref *url.URL) (*url.URL, error) {
 		return nil, constants.ErrImportNoBase
 	}
 	target := b.url.ResolveReference(ref)
-	if !strings.HasPrefix(path.Clean(target.Path)+"/", string(b.root)) {
+	if !b.contains(target) {
 		return nil, constants.ErrImportEscape
 	}
 	return target, nil
+}
+
+// contains reports whether target is under the base, in both readings of a path. The
+// decoded one catches a ".." that is written with escapes. The escaped one tells
+// "/a/b" from a base of "/a%2Fb", which decode alike and can name different things.
+func (b DataBase) contains(target *url.URL) bool {
+	prefix := strings.TrimSuffix(path.Clean(b.url.Path), "/") + "/"
+	return strings.HasPrefix(path.Clean(target.Path)+"/", prefix) &&
+		strings.HasPrefix(target.EscapedPath(), b.url.EscapedPath())
 }
 
 // baseOrigin reports whether a reference was resolved against the data base. A

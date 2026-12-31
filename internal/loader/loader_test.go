@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tsvsheet/go-tsvsheet"
 
+	"github.com/tsvsheet/tsvsheet.go/internal/constants"
 	"github.com/tsvsheet/tsvsheet.go/internal/loader"
 )
 
@@ -44,9 +45,33 @@ func TestFS_AbsoluteAndEscapeAreRefused(t *testing.T) {
 	ld := loader.FS(loader.Dir(dir), tsvsheet.DefaultLimits())
 
 	_, _, absErr := ld("main.tsvt", "/etc/hosts")
-	require.Error(t, absErr) // os.Root refuses an absolute path
+	require.ErrorIs(t, absErr, constants.ErrReferenceRooted)
 	_, _, upErr := ld("main.tsvt", "../escape.tsvt")
 	require.Error(t, upErr) // …and a `..` traversal out of root
+}
+
+// TestFS_AbsoluteReferenceNeverReadsAFileInside proves that a rooted reference is refused
+// even when a file of that name is under the root: joining the two paths would read it.
+func TestFS_AbsoluteReferenceNeverReadsAFileInside(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	write(t, dir, "etc/x.tsvt", "=output(1)\n")
+	ld := loader.FS(loader.Dir(dir), tsvsheet.DefaultLimits())
+
+	_, _, err := ld("main.tsvt", "/etc/x.tsvt")
+	require.ErrorIs(t, err, constants.ErrReferenceRooted)
+	_, resolved, err := ld("main.tsvt", "etc/x.tsvt")
+	require.NoError(t, err)
+	assert.Equal(t, tsvsheet.Path(filepath.Join("etc", "x.tsvt")), resolved)
+}
+
+// TestFS_EmptyReference proves that a reference to nothing is refused, not a crash.
+func TestFS_EmptyReference(t *testing.T) {
+	t.Parallel()
+
+	_, _, err := loader.FS(loader.Dir(t.TempDir()), tsvsheet.DefaultLimits())("main.tsvt", "")
+	require.ErrorIs(t, err, constants.ErrNotRegular)
 }
 
 func TestFS_MissingFile(t *testing.T) {
@@ -65,15 +90,15 @@ func TestFS_OpenRootFails(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestFS_ReadAllErrorOnDirectory(t *testing.T) {
+func TestFS_DirectoryIsRefused(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "nested"), 0o750))
 	ld := loader.FS(loader.Dir(dir), tsvsheet.DefaultLimits())
 
-	_, _, err := ld("main.tsvt", "nested") // opens, but reading a directory fails
-	require.Error(t, err)
+	_, _, err := ld("main.tsvt", "nested")
+	require.ErrorIs(t, err, constants.ErrNotRegular)
 }
 
 func TestFS_ParseError(t *testing.T) {
@@ -89,14 +114,14 @@ func TestFS_ParseError(t *testing.T) {
 
 // ---- Unconfined (any path) ----------------------------------------------
 
-func TestUnconfined_BareResolvesAgainstRoot(t *testing.T) {
+func TestUnconfined_BareResolvesBesideTheTopSheet(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	write(t, dir, "child.tsvt", "=output(9)\n")
-	ld := loader.Unconfined(loader.Dir(dir), tsvsheet.DefaultLimits())
+	ld := loader.Unconfined(tsvsheet.DefaultLimits())
 
-	sub, resolved, err := ld("main.tsvt", "child.tsvt")
+	sub, resolved, err := ld(tsvsheet.Path(filepath.Join(dir, "main.tsvt")), "child.tsvt")
 	require.NoError(t, err)
 	assert.Equal(t, tsvsheet.Path(filepath.Join(dir, "child.tsvt")), resolved)
 	assert.Equal(t, "9", sub.Compute()[0][0])
@@ -107,11 +132,30 @@ func TestUnconfined_RelativeFromSubdirBase(t *testing.T) {
 
 	dir := t.TempDir()
 	write(t, dir, "sub/leaf.tsvt", "=output(7)\n")
-	ld := loader.Unconfined(loader.Dir(dir), tsvsheet.DefaultLimits())
+	ld := loader.Unconfined(tsvsheet.DefaultLimits())
 
 	_, resolved, err := ld(tsvsheet.Path(filepath.Join(dir, "sub", "mid.tsvt")), "leaf.tsvt")
 	require.NoError(t, err)
 	assert.Equal(t, tsvsheet.Path(filepath.Join(dir, "sub", "leaf.tsvt")), resolved)
+}
+
+// TestUnconfined_SheetInTheWorkingDirectory proves that a sheet outside the directory of
+// the top sheet resolves its own references beside itself. A bare base used to mean the
+// directory of the top sheet, so a file of the same name there was read instead.
+func TestUnconfined_SheetInTheWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "mid.tsvt", "=output(0)\n")
+	write(t, dir, "leaf.tsvt", "=output(1)\n")
+	write(t, dir, "sub/leaf.tsvt", "=output(2)\n")
+	t.Chdir(dir)
+	ld := loader.Unconfined(tsvsheet.DefaultLimits())
+
+	_, mid, err := ld(tsvsheet.Path(filepath.Join("sub", "main.tsvt")), "../mid.tsvt")
+	require.NoError(t, err)
+	leaf, resolved, err := ld(mid, "leaf.tsvt")
+	require.NoError(t, err)
+	assert.Equal(t, tsvsheet.Path("leaf.tsvt"), resolved)
+	assert.Equal(t, "1", leaf.Compute()[0][0])
 }
 
 func TestUnconfined_AbsoluteAndEscapeAllowed(t *testing.T) {
@@ -119,7 +163,7 @@ func TestUnconfined_AbsoluteAndEscapeAllowed(t *testing.T) {
 
 	dir := t.TempDir()
 	abs := write(t, dir, "abs.tsvt", "=output(1)\n")
-	ld := loader.Unconfined(loader.Dir(t.TempDir()), tsvsheet.DefaultLimits()) // an unrelated root
+	ld := loader.Unconfined(tsvsheet.DefaultLimits())
 
 	_, resolved, err := ld("main.tsvt", tsvsheet.Path(abs))
 	require.NoError(t, err)
@@ -129,7 +173,7 @@ func TestUnconfined_AbsoluteAndEscapeAllowed(t *testing.T) {
 func TestUnconfined_MissingFile(t *testing.T) {
 	t.Parallel()
 
-	ld := loader.Unconfined(loader.Dir(t.TempDir()), tsvsheet.DefaultLimits())
+	ld := loader.Unconfined(tsvsheet.DefaultLimits())
 	_, _, err := ld("main.tsvt", "absent.tsvt")
 	require.Error(t, err)
 }
@@ -149,9 +193,13 @@ func TestLoader_RefusesOverBudgetSiblings(t *testing.T) {
 
 	for name, ld := range map[string]tsvsheet.Loader{
 		"fs":         loader.FS(loader.Dir(dir), tight),
-		"unconfined": loader.Unconfined(loader.Dir(dir), tight),
+		"unconfined": loader.Unconfined(tight),
 	} {
-		_, _, err := ld("a.tsvt", "big.tsvt")
+		base := tsvsheet.Path("a.tsvt")
+		if name == "unconfined" {
+			base = tsvsheet.Path(filepath.Join(dir, "a.tsvt"))
+		}
+		_, _, err := ld(base, "big.tsvt")
 		require.ErrorIs(t, err, tsvsheet.ErrDocTooLarge, "%s must refuse the over-budget sibling", name)
 		assert.Contains(t, err.Error(), "big.tsvt", "%s names the refused sheet", name)
 	}

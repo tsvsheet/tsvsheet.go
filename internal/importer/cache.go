@@ -13,6 +13,9 @@ type cacheKey struct {
 	accept tsvsheet.MediaType
 }
 
+// entries are the successful fetches since one refresh.
+type entries map[cacheKey]tsvsheet.FetchResult
+
 // Cache is the frontend-owned, cross-pass import cache (ADR 0006 §6): it wraps a
 // tsvsheet.Fetcher and memoizes successes so ordinary and clock-ticker recomputes
 // reuse fetched values with NO network, and only an explicit refresh (Clear)
@@ -24,28 +27,31 @@ type cacheKey struct {
 // must not be copied, and serve fetches concurrently.
 type Cache struct {
 	inner tsvsheet.Fetcher
-	cache map[cacheKey]tsvsheet.FetchResult
+	cache entries
 	mu    sync.Mutex
 }
 
 // NewCache wraps inner with a cross-pass memoizing cache.
 func NewCache(inner tsvsheet.Fetcher) *Cache {
-	return &Cache{inner: inner, cache: map[cacheKey]tsvsheet.FetchResult{}}
+	return &Cache{inner: inner, cache: entries{}}
 }
 
 // Fetch returns the cached result for (url, accept) when present, otherwise
 // delegates to the inner Fetcher and caches a success. It is safe for
-// concurrent use.
+// concurrent use. A result is kept only for the refresh period its fetch began in:
+// when Clear runs during the fetch, the result can be older than the refresh, so the
+// next Fetch asks the inner Fetcher again.
 func (c *Cache) Fetch(url tsvsheet.ImportURL, accept tsvsheet.MediaType) (tsvsheet.FetchResult, error) {
 	key := cacheKey{url: url, accept: accept}
-	if res, ok := c.load(key); ok {
+	current, res, ok := c.load(key)
+	if ok {
 		return res, nil
 	}
 	res, err := c.inner.Fetch(url, accept)
 	if err != nil {
 		return tsvsheet.FetchResult{}, err
 	}
-	c.store(key, res)
+	c.store(current, key, res)
 	return res, nil
 }
 
@@ -53,20 +59,22 @@ func (c *Cache) Fetch(url tsvsheet.ImportURL, accept tsvsheet.MediaType) (tsvshe
 func (c *Cache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cache = map[cacheKey]tsvsheet.FetchResult{}
+	c.cache = entries{}
 }
 
-// load returns the cached result for key, if any.
-func (c *Cache) load(key cacheKey) (tsvsheet.FetchResult, bool) {
+// load returns the cached result for key, if any, and the entries it looked in.
+func (c *Cache) load(key cacheKey) (entries, tsvsheet.FetchResult, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	res, ok := c.cache[key]
-	return res, ok
+	return c.cache, res, ok
 }
 
-// store records a successful fetch under key.
-func (c *Cache) store(key cacheKey, res tsvsheet.FetchResult) {
+// store records a successful fetch under key in the entries that its load looked in.
+// Clear replaces the entries, so a result from before it goes to the old ones, which
+// nothing reads any more.
+func (c *Cache) store(into entries, key cacheKey, res tsvsheet.FetchResult) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cache[key] = res
+	into[key] = res
 }

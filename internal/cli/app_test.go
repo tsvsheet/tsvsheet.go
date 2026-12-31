@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -177,4 +179,25 @@ func TestExitCode(t *testing.T) {
 	assert.Equal(t, exitSyntaxError, exitCode(tsvsheet.ErrSyntax.With(nil)))
 	assert.Equal(t, exitError, exitCode(constants.ErrDiagnostics.With(nil)))
 	assert.Equal(t, exitError, exitCode(errors.New("boom")))
+}
+
+// TestCLI_AllowAnyPaths_SheetsOutsideTheTopDirectory proves that a sheet in the working
+// directory reads the files beside it, also when the top sheet is in another directory
+// that has a file of the same name.
+func TestCLI_AllowAnyPaths_SheetsOutsideTheTopDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "sub"), 0o750))
+	for file, content := range map[string]string{
+		"sub/main.tsvt": "=sheet(\"../mid.tsvt\")\n",
+		"mid.tsvt":      "=output(sheet(\"leaf.tsvt\"))\n",
+		"leaf.tsvt":     "=output(\"right\")\n",
+		"sub/leaf.tsvt": "=output(\"wrong\")\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(content), 0o600))
+	}
+	t.Chdir(dir)
+
+	out, err := runCLI(t, "render", "--allow-any-paths", "sub/main.tsvt")
+	require.NoError(t, err)
+	assert.Contains(t, out, "right")
 }

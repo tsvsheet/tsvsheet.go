@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/tsvsheet/tsvsheet.go/internal/constants"
+	"github.com/tsvsheet/tsvsheet.go/internal/regular"
 )
 
 // Root is the directory a server publishes. Every request is confined to it via
@@ -81,10 +82,9 @@ func checkRoot(root Root) error {
 // refuses one — the two checks are independent, and this one also holds for a
 // client that is not the importer.
 //
-// The open is non-blocking (openFlags). A blocking open of a FIFO waits for a
-// writer that may not come, which would pin the handler — and, for a scoped
-// server, the command that started it — indefinitely. Opening first and judging
-// the mode afterwards also closes the race a stat-then-open would leave.
+// Only a regular file is served. A directory, a FIFO or a device is refused before a
+// single header is written, and without waiting for it: a FIFO with no writer would
+// otherwise pin the handler and, for a scoped server, the command that started it.
 func serveFile(w http.ResponseWriter, r *http.Request, root Root, media MediaType) {
 	confined, err := os.OpenRoot(string(root))
 	if err != nil {
@@ -93,23 +93,12 @@ func serveFile(w http.ResponseWriter, r *http.Request, root Root, media MediaTyp
 	}
 	defer func() { _ = confined.Close() }()
 	name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-	file, err := confined.OpenFile(name, openFlags, 0)
+	file, err := regular.Open(confined.OpenFile, regular.Path(name))
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer func() { _ = file.Close() }()
-	writeFile(w, file, media)
-}
-
-// writeFile streams a regular file with its media type. Anything else — a
-// directory, a FIFO, a device — is refused before a single header is written.
-func writeFile(w http.ResponseWriter, file *os.File, media MediaType) {
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		http.Error(w, "not a regular file", http.StatusNotFound)
-		return
-	}
 	w.Header().Set("Content-Type", string(media))
 	_, _ = io.Copy(w, file)
 }

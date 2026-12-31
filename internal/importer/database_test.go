@@ -3,6 +3,7 @@ package importer
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,6 +23,9 @@ func TestNewDataBase_SchemePolicyHasNoExemption(t *testing.T) {
 		"http://data.example.com/team/":  constants.ErrImportScheme, // cleartext to a remote host
 		"ftp://data.example.com/":        constants.ErrImportScheme, // not http(s)
 		"data/balances.tsv":              constants.ErrImportScheme, // no scheme at all
+		"https:///data":                  constants.ErrImportURL,    // no host
+		"https://:8443/data":             constants.ErrImportURL,    // a port, but no host
+		"https:data":                     constants.ErrImportURL,    // no host: the rest is opaque
 	}
 	for raw, want := range cases {
 		_, err := NewDataBase(BaseURL(raw))
@@ -40,20 +44,57 @@ func TestNewDataBase_MalformedURL(t *testing.T) {
 	require.ErrorIs(t, err, constants.ErrImportURL)
 }
 
-func TestBasePrefix_NormalizesToTrailingSlash(t *testing.T) {
+func TestNewDataBase_NormalizesToTrailingSlash(t *testing.T) {
 	t.Parallel()
 
-	cases := map[basePath]basePath{
+	cases := map[string]string{
 		"":           "/",
 		"/":          "/",
 		"/team":      "/team/",
 		"/team/":     "/team/",
 		"/a/../team": "/team/",
 		"/team/sub/": "/team/sub/",
+		"/a%2Fb":     "/a%2Fb/",
+		"/a%20b":     "/a%20b/",
 	}
 	for in, want := range cases {
-		assert.Equal(t, want, basePrefix(in), string(in))
+		base, err := NewDataBase(BaseURL("https://data.example.com" + in))
+		require.NoError(t, err, in)
+		got, _, err := New(Config{Base: base}).resolve("x.tsv")
+		require.NoError(t, err, in)
+		assert.Equal(t, "https://data.example.com"+want+"x.tsv", got.String(), in)
 	}
+}
+
+// TestUnderSlash_SiblingCannotSatisfyContainment proves that the closing slash keeps out a
+// path that only starts with the name of the base.
+func TestUnderSlash_SiblingCannotSatisfyContainment(t *testing.T) {
+	t.Parallel()
+
+	base := DataBase{url: underSlash(&url.URL{Scheme: "https", Host: "data.example.com", Path: "/team"})}
+	contained := map[string]bool{}
+	for _, path := range []string{"/team/x.tsv", "/team/sub/x.tsv", "/teamster/x.tsv", "/team", "/"} {
+		contained[path] = base.contains(&url.URL{Scheme: "https", Host: "data.example.com", Path: path})
+	}
+
+	assert.Equal(t, map[string]bool{
+		"/team/x.tsv":     true,
+		"/team/sub/x.tsv": true,
+		"/teamster/x.tsv": false,
+		"/team":           false,
+		"/":               false,
+	}, contained)
+}
+
+// TestFetcherResolve_EscapedSlashIsNotADirectory proves that a sheet cannot leave a base
+// whose path has an escaped slash for the directory that the path decodes to.
+func TestFetcherResolve_EscapedSlashIsNotADirectory(t *testing.T) {
+	t.Parallel()
+
+	base, err := NewDataBase("https://data.example.com/a%2Fb")
+	require.NoError(t, err)
+	_, _, err = New(Config{Base: base}).resolve("../a/b/x.tsv")
+	require.ErrorIs(t, err, constants.ErrImportEscape)
 }
 
 func TestFetcherResolve_AbsolutePassesThroughUnchanged(t *testing.T) {

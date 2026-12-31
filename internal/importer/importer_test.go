@@ -2,6 +2,7 @@ package importer
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -165,13 +166,76 @@ func TestNew_DefaultsClientAndInstallsCheckRedirect(t *testing.T) {
 	require.NotNil(t, f.client.CheckRedirect) // redirect guard installed
 }
 
-func TestNew_KeepsInjectedClient(t *testing.T) {
+// TestNew_LeavesTheInjectedClientAlone proves that the Fetcher takes the settings of the
+// injected client, installs its redirect policy on a copy, and never on the original.
+func TestNew_LeavesTheInjectedClientAlone(t *testing.T) {
 	t.Parallel()
 
-	injected := &http.Client{}
+	injected := &http.Client{Transport: &http.Transport{}, Timeout: time.Minute}
 	f := New(Config{Client: injected})
-	assert.Same(t, injected, f.client)
-	require.NotNil(t, injected.CheckRedirect) // installed onto the injected client
+	assert.Same(t, injected.Transport, f.client.Transport)
+	assert.Equal(t, time.Minute, f.client.Timeout)
+	assert.NotNil(t, f.client.CheckRedirect)
+	assert.Nil(t, injected.CheckRedirect)
+}
+
+// TestNew_FetchersThatShareAClientKeepTheirOwnPolicy proves that a later Fetcher with a
+// wider allowlist does not widen the redirects of an earlier one.
+func TestNew_FetchersThatShareAClientKeepTheirOwnPolicy(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "http://localhost:"+port(t, r.Host)+"/end", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", string(cellMedia))
+	}))
+	t.Cleanup(srv.Close)
+	shared := &http.Client{}
+	narrow := New(Config{Client: shared, AllowedHosts: []HostPattern{"127.0.0.1"}, MaxBytes: 1})
+	wide := New(Config{Client: shared, AllowedHosts: []HostPattern{"127.0.0.1", "localhost"}, MaxBytes: 1})
+
+	_, err := narrow.Fetch(tsvsheet.ImportURL(srv.URL+"/start"), cellMedia)
+	require.ErrorIs(t, err, constants.ErrImportRedirect)
+	assert.NotNil(t, wide.client.CheckRedirect)
+}
+
+// port returns the port of a host:port.
+func port(t *testing.T, hostport string) string {
+	t.Helper()
+	_, p, err := net.SplitHostPort(hostport)
+	require.NoError(t, err)
+	return p
+}
+
+// TestNew_CopiesTheAllowlist proves that a caller cannot change who a Fetcher may reach
+// after it is built.
+func TestNew_CopiesTheAllowlist(t *testing.T) {
+	t.Parallel()
+
+	hosts := []HostPattern{"good.example.com"}
+	f := New(Config{AllowedHosts: hosts})
+	hosts[0] = "evil.example.com"
+	assert.True(t, f.hostAllowed("good.example.com"))
+	assert.False(t, f.hostAllowed("evil.example.com"))
+}
+
+// TestFetch_ReportsWhereARedirectEnded proves that the result names the URL that the
+// value came from, not the one the fetch began at.
+func TestFetch_ReportsWhereARedirectEnded(t *testing.T) {
+	t.Parallel()
+
+	f, srv := tlsFetcher(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/end", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", string(cellMedia))
+	})
+	res, err := f.Fetch(tsvsheet.ImportURL(srv.URL+"/start"), cellMedia)
+	require.NoError(t, err)
+	assert.Equal(t, tsvsheet.ImportURL(srv.URL+"/end"), res.URL)
 }
 
 // TestContextFor_ZeroTimeoutIsNotAnExpiredDeadline pins the trap the doc names:
@@ -193,22 +257,4 @@ func TestContextFor_ZeroTimeoutIsNotAnExpiredDeadline(t *testing.T) {
 	defer cancelTimed()
 	_, hasDeadline = timed.Deadline()
 	assert.True(t, hasDeadline, "a positive timeout does set one")
-}
-
-// TestConfig_NilClientGetsADefaultAndAlwaysOursCheckRedirect pins the injection
-// contract: a caller may omit the client entirely, and either way the Fetcher
-// installs its own CheckRedirect — an injected client that kept its own would
-// follow redirects without re-validating the host, which is the whole point of
-// the allowlist.
-func TestConfig_NilClientGetsADefaultAndAlwaysOursCheckRedirect(t *testing.T) {
-	t.Parallel()
-
-	fromNil := New(Config{})
-	require.NotNil(t, fromNil.client)
-	assert.NotNil(t, fromNil.client.CheckRedirect)
-
-	injected := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
-	fromInjected := New(Config{Client: injected})
-	assert.Same(t, injected, fromInjected.client, "the injected client is kept")
-	assert.NotNil(t, injected.CheckRedirect, "but its CheckRedirect is replaced with ours")
 }
