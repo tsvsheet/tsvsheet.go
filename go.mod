@@ -6,13 +6,13 @@ require (
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/charmbracelet/x/ansi v0.12.2
-	github.com/gomatic/go-app v0.9.0
+	github.com/gomatic/go-app v0.9.1
 	github.com/gomatic/go-error v0.3.19
 	github.com/gomatic/go-log v0.4.0
 	github.com/stretchr/testify v1.12.1
-	github.com/tsvsheet/go-isnow v0.1.13
-	github.com/tsvsheet/go-tsvsheet v0.31.0
-	github.com/tsvsheet/tsvsheet.api v0.4.0
+	github.com/tsvsheet/go-isnow v0.1.14
+	github.com/tsvsheet/go-tsvsheet v0.31.1
+	github.com/tsvsheet/tsvsheet.api v0.4.1
 	github.com/urfave/cli/v3 v3.17.1
 )
 
